@@ -7,8 +7,14 @@ Missing files contribute zero and are reported explicitly in ``sources``.
 Stage counts are cumulative and nested: membership in a later stage implies
 every earlier one. A key stays counted in every stage it ever reached, even if
 the issue was later reopened, and keys known only from ledger events or
-``created[]`` PR entries are closed into every preceding stage. ``discarded``
-and ``needs_human`` are side exits and carry no conversion ratios. The
+``created[]`` PR entries are closed into every preceding stage. The primary
+path is ``discovered → admitted → attempted → verified → applied → resolved``;
+``published`` ("reached a PR"), ``discarded`` and ``needs_human`` are side
+stages that are counted and rendered but carry no conversion ratio into or out
+of them. ``published`` is not downstream of ``resolved``: an in-flight
+``pr_opened`` PR is published but not resolved, while a local
+``bluei patches apply`` resolves without ever publishing. A suppressed finding
+was discovered; contradictory later evidence for it is ignored. The
 ``discovered`` stage counts unique non-empty finding ids from
 ``findings.jsonl``; rows without a usable id are reported as
 ``rows_without_id`` and excluded from the stage. Malformed rows and records are
@@ -34,12 +40,13 @@ STAGE_ORDER = (
     "verified",
     "applied",
     "resolved",
-    "published",
 )
 
-# Side exits: counted in ``stages`` but no conversion ratios into or out of
-# them.
-SIDE_EXITS = ("discarded", "needs_human")
+# Side stages: counted in ``stages`` and rendered, but no conversion ratios
+# into or out of them. ``published`` means "reached a PR"; it is not a step
+# after ``resolved`` (an in-flight PR is published but not resolved, and a
+# local apply resolves without publishing).
+SIDE_STAGES = ("published", "discarded", "needs_human")
 
 BY_RULE_STAGES = ("attempted", "verified", "applied", "discarded", "resolved")
 
@@ -200,6 +207,7 @@ def build_outcome_funnel(
     event_rows = _list_records(events)
 
     admitted_keys: set[str] = set()
+    suppressed_keys: set[str] = set()
     issue_key_by_index: Dict[int, str] = {}
     issue_rule_by_key: Dict[str, str] = {}
     finding_rule: Dict[str, str] = {}
@@ -208,6 +216,16 @@ def build_outcome_funnel(
         rule = row.get("rule")
         if fid and rule and str(fid) not in finding_rule:
             finding_rule[str(fid)] = str(rule)
+
+    for issue in issue_records:
+        if not _is_suppressed(issue):
+            continue
+        finding_key = _finding_key(issue.get("finding_id"))
+        if finding_key:
+            suppressed_keys.add(finding_key)
+        issue_id = issue.get("issue_id") or issue.get("id")
+        if issue_id is not None and str(issue_id) != "":
+            suppressed_keys.add(f"issue:{issue_id}")
 
     for index, issue in enumerate(issue_records):
         if _is_suppressed(issue):
@@ -302,13 +320,30 @@ def build_outcome_funnel(
                 published.add(key)
 
     # Cumulative closure: membership in a later stage implies every earlier
-    # one. Applied/resolved/published evidence propagates backwards in
+    # one. Resolved/discarded/published evidence propagates backwards in
     # dependency order, so keys known only from ledger events or ``created[]``
-    # PR entries join every preceding stage too.
-    applied |= resolved | published
-    verified |= applied | discarded
+    # PR entries join every preceding stage too. ``published`` is a side
+    # stage: it joins ``verified`` (and thus the stages before it) but not
+    # ``applied`` or ``resolved``.
+    applied |= resolved
+    verified |= applied | discarded | published
     attempted |= verified
     admitted_keys |= attempted
+
+    # A suppressed finding was discovered; contradictory later evidence for
+    # it (ledger events, ``created[]`` PR entries) is ignored and must not
+    # re-enter a stage through the closure.
+    for keys in (
+        admitted_keys,
+        attempted,
+        verified,
+        applied,
+        discarded,
+        resolved,
+        needs_human,
+        published,
+    ):
+        keys -= suppressed_keys
     discovered |= admitted_keys
 
     def rule_for_key(key: str) -> str:
@@ -384,12 +419,15 @@ def build_outcome_funnel(
     }
     if isinstance(sources, dict):
         for filename, entry in sources.items():
-            if (
-                filename in source_report
-                and isinstance(entry, dict)
-                and "present" in entry
-            ):
+            if filename not in source_report or not isinstance(entry, dict):
+                continue
+            if "present" in entry:
                 source_report[filename]["present"] = bool(entry["present"])
+            if entry.get("skipped"):
+                source_report[filename]["skipped"] = (
+                    int(source_report[filename].get("skipped", 0))
+                    + int(entry["skipped"])
+                )
 
     return {
         "stages": stages,
@@ -424,18 +462,48 @@ def load_outcome_funnel(state_dir: Path) -> Dict[str, Any]:
     state_present = state_path.is_file()
     events_present = events_path.is_file()
 
-    findings = (
-        read_jsonl(findings_path, dicts_only=False) if findings_present else None
-    )
+    # An unreadable source (including invalid UTF-8) degrades to empty and is
+    # reported as skipped; it never aborts the funnel.
+    source_skips: Dict[str, int] = {}
+    if findings_present:
+        try:
+            findings = read_jsonl(findings_path, dicts_only=False)
+        except (OSError, ValueError):
+            findings = []
+            source_skips["findings.jsonl"] = 1
+    else:
+        findings = None
+
     issues = _load_issues_raw(issues_path) if issues_present else None
-    state = load_state(state_path) if state_present else None
-    events = read_jsonl(events_path, dicts_only=False) if events_present else None
+
+    if state_present:
+        try:
+            state = load_state(state_path)
+        except (OSError, ValueError):
+            state = {}
+            source_skips["state.json"] = 1
+    else:
+        state = None
+
+    if events_present:
+        try:
+            events = read_jsonl(events_path, dicts_only=False)
+        except (OSError, ValueError):
+            events = []
+            source_skips["retained_patch_events.jsonl"] = 1
+    else:
+        events = None
 
     return build_outcome_funnel(
         findings=findings,
         issues=issues,
         state=state,
         events=events,
+        sources={
+            filename: {"present": True, "skipped": skipped}
+            for filename, skipped in source_skips.items()
+        }
+        or None,
     )
 
 
@@ -464,9 +532,9 @@ def render_funnel_text(funnel: Dict[str, Any]) -> str:
             f"{stage_name:<14}{int(stages.get(stage_name, 0)):>8}  {conversion:>12}"
         )
         previous = stage_name
-    for stage_name in SIDE_EXITS:
+    for stage_name in SIDE_STAGES:
         lines.append(
-            f"{stage_name:<14}{int(stages.get(stage_name, 0)):>8}  {'side exit':>12}"
+            f"{stage_name:<14}{int(stages.get(stage_name, 0)):>8}  {'side stage':>12}"
         )
 
     lines.extend(["", "By rule:"])

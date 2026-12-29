@@ -1087,7 +1087,7 @@ reopened issue still counts as resolved and verified). Stages are cumulative
 and nested: membership in a later stage implies every earlier one, and keys
 known only from ledger events or `created[]` PR entries are closed into every
 preceding stage (`resolved ⊆ applied ⊆ verified ⊆ attempted ⊆ admitted ⊆
-discovered`, and `published ⊆ applied`, `discarded ⊆ verified`):
+discovered`, plus `published ⊆ verified` and `discarded ⊆ verified`):
 
 - Primary path: `discovered` (unique non-empty `finding_id`s from
   `findings.jsonl`; repeated rows count once, rows without a usable id are
@@ -1100,28 +1100,35 @@ discovered`, and `published ⊆ applied`, `discarded ⊆ verified`):
   `resolved_verified`/`resolved_merged` status) → `applied` (`applied_fix_patch`,
   `applied` ledger events including every batch member, `pr_opened` history, or
   `github.pr_number` — the live-PR repair path) → `resolved` (any `resolved_*`
-  history event or current status) → `published` (`github.pr_number`/`pr_url`,
-  `pr_opened` history/status, or `state.json` PR `created[]` entries).
-- Side exits (counted, but no ratios into or out of them): `discarded`
-  (`discarded_fix_patches` or `discarded` ledger events) and `needs_human`
-  (a `needs-human-*` history event or current status). `fix_failed_verification`
-  is not an `IssueStatus` member, remains actionable, and is excluded from
-  `needs_human`.
+  history event or current status).
+- Side stages (counted and rendered as "side stage", but no conversion ratios
+  into or out of them): `published` ("reached a PR": `github.pr_number`/`pr_url`,
+  `pr_opened` history/status, or `state.json` PR `created[]` entries; it is
+  not a step after `resolved` — an in-flight `pr_opened` PR is published but
+  not resolved, while a local `bluei patches apply` resolves without ever
+  publishing), `discarded` (`discarded_fix_patches` or `discarded` ledger
+  events), and `needs_human` (a `needs-human-*` history event or current
+  status). `fix_failed_verification` is not an `IssueStatus` member, remains
+  actionable, and is excluded from `needs_human`.
 
 An issue without a `finding_id` is keyed by its own issue id and is never
 joined to finding-keyed events. Suppressed detection is case-insensitive
-(`issue_id` `SUPPRESSED` or status `suppressed_cross_cycle`). Malformed input
-never aborts the funnel: a non-dict row in `findings.jsonl`, an `issues.json`
-whose `issues` is not a list, or a non-dict issue record is skipped and counted
-in `sources[...]["skipped"]`, and the funnel still renders. Conversion ratios
+(`issue_id` `SUPPRESSED` or status `suppressed_cross_cycle`); a suppressed
+finding was discovered, but contradictory later evidence for it (ledger
+events, `created[]` PR entries) is ignored and it never re-enters any later
+stage. Malformed input never aborts the funnel: a non-dict row in
+`findings.jsonl`, an `issues.json` whose `issues` is not a list, or a non-dict
+issue record is skipped; a source that cannot be read (including invalid
+UTF-8) degrades to empty with `present` still true; all are counted in
+`sources[...]["skipped"]`, and the funnel still renders. Conversion ratios
 exist only along the primary path (`discovered_to_admitted` …
-`resolved_to_published`) and are `None` where the preceding count is zero; side
-exits render as "side exit" without a conversion value. Per-rule counts cover
+`applied_to_resolved`) and are `None` where the preceding count is zero; side
+stages render as "side stage" without a conversion value. Per-rule counts cover
 attempted/verified/applied/discarded/resolved. Each source reports presence and
 (raw) record count (`state.json` counts top-level `created[]` entries); the
-findings and issues sources additionally report `skipped`, and findings reports
-`rows_without_id`. It is read-only: missing files and ledgers contribute zeros
-and are reported as missing. With `--funnel`, `--format` supports `text`
+findings and issues sources always report `skipped`, any source that fails to
+load reports `skipped`, and findings reports `rows_without_id`. It is read-only:
+missing files and ledgers contribute zeros and are reported as missing. With `--funnel`, `--format` supports `text`
 (default) or `json` only (other formats exit 1) and `--watch` is rejected with
 exit 1; `--output <path>` (or `-o`, `--output=<path>`) writes the rendered
 output to a file, exiting 1 with a `could not write report to` message when the

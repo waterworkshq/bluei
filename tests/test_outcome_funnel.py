@@ -11,14 +11,14 @@ from pathlib import Path
 import pytest
 
 from bluei.engine.funnel import (
-    SIDE_EXITS,
+    SIDE_STAGES,
     STAGE_ORDER,
     build_outcome_funnel,
     load_outcome_funnel,
     render_funnel_text,
 )
 
-ALL_STAGES = (*STAGE_ORDER, *SIDE_EXITS)
+ALL_STAGES = (*STAGE_ORDER, *SIDE_STAGES)
 
 ROOT = Path(__file__).resolve().parents[1]
 BLUEI_CLI = ROOT / "bin" / "bluei.py"
@@ -138,14 +138,13 @@ def test_each_stage_and_ratios():
     assert ratios["attempted_to_verified"] == pytest.approx(2 / 3)
     assert ratios["verified_to_applied"] == pytest.approx(0.5)
     assert ratios["applied_to_resolved"] == pytest.approx(1.0)
-    assert ratios["resolved_to_published"] == pytest.approx(1.0)
+    assert "resolved_to_published" not in ratios
     assert set(ratios) == {
         "discovered_to_admitted",
         "admitted_to_attempted",
         "attempted_to_verified",
         "verified_to_applied",
         "applied_to_resolved",
-        "resolved_to_published",
     }
     assert result["by_rule"] == {
         "ruff-b904": {
@@ -409,7 +408,7 @@ def test_render_text_table_contains_stages_rules_and_sources():
     assert "Outcome Funnel" in text
     for stage in ALL_STAGES:
         assert stage in text
-    assert "side exit" in text
+    assert "side stage" in text
     assert "ruff-b904" in text
     assert "findings.jsonl: present (1 records)" in text
     assert "state.json: missing (0 records)" in text
@@ -848,19 +847,72 @@ def test_stages_are_cumulative_nested_across_every_source_kind():
         >= stages["applied"]
         >= stages["resolved"]
     )
-    assert stages["applied"] >= stages["published"]
+    # published is a side stage: it joins verified (and earlier stages), but
+    # is neither downstream of resolved nor a prerequisite of it.
+    assert stages["verified"] >= stages["published"]
     assert stages["verified"] >= stages["discarded"]
     assert stages == {
         "discovered": 5,
         "admitted": 5,
         "attempted": 5,
         "verified": 5,
-        "applied": 5,
+        "applied": 4,
         "discarded": 1,
         "resolved": 2,
         "needs_human": 0,
         "published": 2,
     }
+
+    # A published-only PR is not resolved, so published is not a subset of
+    # resolved.
+    published_only = build_outcome_funnel(
+        findings=[_finding("p1")],
+        issues={
+            "issues": [
+                _issue(
+                    "p1",
+                    status="pr_opened",
+                    history=[
+                        {"event": "open"},
+                        {"event": "fix_attempted"},
+                        {"event": "pr_opened"},
+                    ],
+                )
+            ]
+        },
+        state={},
+        events=[],
+    )
+    assert published_only["stages"]["published"] == 1
+    assert published_only["stages"]["resolved"] == 0
+    assert (
+        published_only["stages"]["verified"]
+        >= published_only["stages"]["published"]
+    )
+
+    # A local apply resolves without ever publishing, so resolved is not a
+    # subset of published.
+    resolved_only = build_outcome_funnel(
+        findings=[_finding("r1")],
+        issues={
+            "issues": [
+                _issue(
+                    "r1",
+                    status="resolved_verified",
+                    history=[
+                        {"event": "open"},
+                        {"event": "fix_attempted"},
+                        {"event": "resolved_verified"},
+                    ],
+                    applied_fix_patch={"patch_name": "local-fix-r1.patch"},
+                )
+            ]
+        },
+        state={},
+        events=[],
+    )
+    assert resolved_only["stages"]["resolved"] == 1
+    assert resolved_only["stages"]["published"] == 0
 
 
 def test_discovered_counts_unique_finding_ids_and_excludes_idless_rows():
@@ -976,6 +1028,98 @@ def test_load_outcome_funnel_tolerates_unreadable_issues_json(tmp_path, payload)
     assert "Outcome Funnel" in render_funnel_text(result)
 
 
+def test_suppressed_finding_does_not_reenter_via_applied_event():
+    findings = [_finding("f1")]
+    issues = {
+        "issues": [
+            {
+                "issue_id": "SUPPRESSED",
+                "finding_id": "f1",
+                "rule": "ruff-b904",
+                "status": "suppressed_cross_cycle",
+            }
+        ]
+    }
+    events = [
+        {"event": "applied", "finding_ids": ["f1"], "rules": ["ruff-b904"]}
+    ]
+    result = build_outcome_funnel(
+        findings=findings, issues=issues, state={}, events=events
+    )
+
+    assert result["stages"]["discovered"] == 1
+    assert result["stages"]["admitted"] == 0
+    assert result["stages"]["applied"] == 0
+    assert result["stages"]["verified"] == 0
+
+
+def test_suppressed_finding_does_not_reenter_via_created_pr():
+    findings = [_finding("f1")]
+    issues = {
+        "issues": [
+            {
+                "issue_id": "SUPPRESSED",
+                "finding_id": "f1",
+                "rule": "ruff-b904",
+                "status": "suppressed_cross_cycle",
+            }
+        ]
+    }
+    state = {
+        "created": [
+            {
+                "type": "pr",
+                "linked_finding_ids": ["f1"],
+                "github_pr_number": 3,
+                "github_pr_url": "https://example.invalid/pull/3",
+            }
+        ]
+    }
+    result = build_outcome_funnel(
+        findings=findings, issues=issues, state=state, events=[]
+    )
+
+    assert result["stages"]["discovered"] == 1
+    assert result["stages"]["admitted"] == 0
+    assert result["stages"]["verified"] == 0
+    assert result["stages"]["published"] == 0
+
+
+@pytest.mark.parametrize(
+    "filename",
+    ["findings.jsonl", "retained_patch_events.jsonl", "state.json"],
+)
+def test_load_outcome_funnel_tolerates_invalid_utf8_in_any_source(
+    tmp_path, filename
+):
+    """Invalid UTF-8 in any source degrades only that source to empty; the
+    funnel renders and the skipped count is reported with present still True."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "findings.jsonl").write_text(
+        json.dumps(_finding("f1")) + "\n", encoding="utf-8"
+    )
+    (state_dir / "issues.json").write_text(
+        json.dumps({"issues": [_issue("f1")]}), encoding="utf-8"
+    )
+    (state_dir / "state.json").write_text(
+        json.dumps({"created": []}), encoding="utf-8"
+    )
+    (state_dir / "retained_patch_events.jsonl").write_text(
+        "", encoding="utf-8"
+    )
+    (state_dir / filename).write_bytes(b'\xff\xfe{"bad": ')
+
+    result = load_outcome_funnel(state_dir)
+
+    assert result["sources"][filename]["present"] is True
+    assert result["sources"][filename]["records"] == 0
+    assert result["sources"][filename]["skipped"] == 1
+    text = render_funnel_text(result)
+    assert "Outcome Funnel" in text
+    assert f"{filename}: present (0 records, 1 skipped)" in text
+
+
 def test_suppressed_detection_is_case_insensitive():
     findings = [_finding("f1"), _finding("f2"), _finding("f3")]
     issues = {
@@ -1009,7 +1153,8 @@ def test_ratios_only_along_primary_path():
     assert result["ratios"]["admitted_to_attempted"] == 0.0
     assert result["ratios"]["attempted_to_verified"] is None
     assert all(
-        "discarded" not in key and "needs_human" not in key
+        side not in key
+        for side in SIDE_STAGES
         for key in result["ratios"]
     )
 
