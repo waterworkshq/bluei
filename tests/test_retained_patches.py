@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import os
 import subprocess
 import sys
 
@@ -28,6 +29,9 @@ def _repo(tmp_path):
     repo.mkdir()
     (repo / "app.py").write_text("value = 1\n")
     _git(repo, "init", "-q")
+    # Repository-local identity so the apply commit never depends on the host's.
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.invalid")
     _git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
          "add", "app.py")
     _git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
@@ -35,8 +39,13 @@ def _repo(tmp_path):
     return repo
 
 
-def _retain(repo, state_dir, identity="f1", prefix="local-fix"):
+def _retain(repo, state_dir, identity="f1", prefix="local-fix", extra=None):
+    """Retain the working tree's change; ``extra`` adds a staged new file."""
     (repo / "app.py").write_text("value = 2\n")
+    for rel, text in (extra or {}).items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text)
+        _git(repo, "add", "--", rel)
     return acceptance.retain_candidate_patch(
         worktree_path=repo, output_dir=state_dir, identity=identity, prefix=prefix,
     )
@@ -136,15 +145,18 @@ class TestProvenance:
 PATCHED = "value = 2\n"
 
 
-def _pending(tmp_path, *, checks=None, members=1):
+def _pending(tmp_path, *, checks=None, members=1, extra=None):
     """A clean checkout at ``base`` plus a retained patch for it on ``members`` issues."""
     from bluei.engine.state import save_issues
 
     repo = _repo(tmp_path)
     state_dir = tmp_path / "state"
     base = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
-    patch = _retain(repo, state_dir, identity="f1")
-    _git(repo, "checkout", "--", "app.py")  # checkout back to the pristine base
+    patch = _retain(repo, state_dir, identity="f1", extra=extra)
+    _git(repo, "reset", "-q", "--hard")  # tree and index back to the pristine base
+    for rel in extra or {}:
+        (repo / rel).unlink(missing_ok=True)  # reset --hard already drops staged adds
+    assert _git(repo, "status", "--porcelain", "--untracked-files=all").stdout == b""
     checks = checks if checks is not None else _checks()
     provenance = rp.build_provenance(
         patch_path=patch, state_dir=state_dir, base=base, checks=checks,
@@ -193,7 +205,8 @@ class TestApply:
         assert _git(repo, "rev-parse", "HEAD").stdout.decode().strip() == base
         assert _git(repo, "status", "--porcelain").stdout == b""
         assert data["issues"][0]["status"] == "open"
-        assert [e["event"] for e in _events(state_dir)] == ["apply-dry-run"]
+        # A dry run is not a decision: nothing reaches the ledger either.
+        assert _events(state_dir) == []
 
     def test_apply_commits_exact_bytes_and_resolves_the_issue(self, tmp_path, monkeypatch):
         monkeypatch.setattr(acceptance, "verify_fix_closed", _closed)
@@ -233,6 +246,90 @@ class TestApply:
         assert all(issue["status"] == "resolved_verified" for issue in issues)
         assert all("verified_fix_patch" not in issue for issue in issues)
 
+    def test_new_and_multiple_files_land_in_tree_index_and_commit(self, tmp_path, monkeypatch):
+        """A patch that adds a file and edits another is applied to the index
+        too, so the gate sees every path and the commit carries all of them."""
+        monkeypatch.setattr(acceptance, "verify_fix_closed", _closed)
+        repo, state_dir, issues_file, data, checks, patch, base = _pending(
+            tmp_path, extra={"pkg/new.py": "VALUE = 2\n"})
+        assert b"new file mode" in patch.read_bytes()
+        result = _apply(repo, state_dir, issues_file, data, checks, tmp_path)
+        assert result["applied"] is True
+        assert (repo / "app.py").read_text() == PATCHED
+        assert (repo / "pkg" / "new.py").read_text() == "VALUE = 2\n"
+        assert _git(repo, "status", "--porcelain", "--untracked-files=all").stdout == b""
+        committed = _git(repo, "show", "--name-status", "--format=", "HEAD").stdout
+        assert b"M\tapp.py" in committed and b"A\tpkg/new.py" in committed
+        assert _git(repo, "ls-tree", "-r", "--name-only", "HEAD").stdout.count(b"pkg/new.py") == 1
+
+    def test_commit_failure_reports_and_leaves_the_issue_pending(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(acceptance, "verify_fix_closed", _closed)
+        repo, state_dir, issues_file, data, checks, patch, base = _pending(tmp_path)
+        _git(repo, "config", "--unset", "user.name")
+        _git(repo, "config", "--unset", "user.email")
+        saved = {k: v for k, v in os.environ.items() if k.startswith("GIT_AUTHOR") or k.startswith("GIT_COMMITTER")}
+        for k in saved:
+            os.environ.pop(k, None)
+        os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+        try:
+            with pytest.raises(rp.PatchOperationError, match="local commit failed"):
+                _apply(repo, state_dir, issues_file, data, checks, tmp_path)
+        finally:
+            os.environ.pop("GIT_CONFIG_GLOBAL", None)
+            os.environ.update(saved)
+        # Verified bytes stay uncommitted in the checkout; the issue is untouched.
+        assert (repo / "app.py").read_text() == PATCHED
+        assert _git(repo, "rev-parse", "HEAD").stdout.decode().strip() == base
+        from bluei.engine.state import load_issues
+
+        issue = load_issues(issues_file)["issues"][0]
+        assert issue["status"] == "open" and issue["verified_fix_patch"] == str(patch)
+        # Nothing claims the apply completed: the ledger stops at the refusal.
+        assert "applied" not in [e["event"] for e in _events(state_dir)]
+
+    def test_persistence_failure_keeps_the_commit_on_the_ledger(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(acceptance, "verify_fix_closed", _closed)
+        repo, state_dir, issues_file, data, checks, patch, base = _pending(tmp_path)
+        import bluei.engine.state as state_module
+
+        def boom(*args, **kwargs):
+            raise OSError("issues.json unreadable")
+
+        monkeypatch.setattr(state_module, "save_issues", boom)
+        with pytest.raises(OSError):
+            _apply(repo, state_dir, issues_file, data, checks, tmp_path)
+        head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+        assert head != base
+        events = _events(state_dir)
+        assert events[-1]["event"] == "applied" and events[-1]["commit"] == head
+        from bluei.engine.state import load_issues
+
+        issue = load_issues(issues_file)["issues"][0]
+        assert issue["status"] == "open" and issue["verified_fix_patch"] == str(patch)
+
+    def test_restore_failure_is_recorded_with_the_backup(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        import bluei.engine.worktree_checkpoint as wc
+
+        repo, state_dir, issues_file, data, checks, patch, base = _pending(tmp_path)
+
+        def broken_restore(checkpoint):
+            # The real restore keeps the backup and flags it before raising.
+            checkpoint.retained = True
+            raise wc.CheckpointRestoreError("disk gone")
+
+        monkeypatch.setattr(wc, "restore_checkpoint", broken_restore)
+        monkeypatch.setattr(acceptance, "verify_fix_closed",
+                            lambda *a, **k: SimpleNamespace(is_closed=False))
+        with pytest.raises(rp.PatchOperationError, match="could not be restored"):
+            _apply(repo, state_dir, issues_file, data, checks, tmp_path)
+        events = _events(state_dir)
+        assert [e["event"] for e in events] == ["apply-started", "apply-failed"]
+        assert events[-1]["restored"] is False
+        assert "CheckpointRestoreError" in events[-1]["restore_error"]
+        assert events[-1]["backup_dir"]
+
 
 class TestApplyRefusals:
     @pytest.mark.parametrize("drift", ["patch-bytes", "head", "dirty", "checks", "provenance",
@@ -255,7 +352,7 @@ class TestApplyRefusals:
             expect = "not clean"
         elif drift == "checks":
             checks = {"control": ["python3", "-c", "assert False"]}
-            expect = "configured checks changed"
+            expect = "configured checks differ"
         elif drift == "provenance":
             issue.pop(rp.PROVENANCE_KEY)
             expect = "no provenance"
@@ -285,7 +382,13 @@ class TestApplyRefusals:
 
     def test_legacy_patch_name_is_refused(self, tmp_path):
         repo, state_dir, issues_file, data, checks, patch, base = _pending(tmp_path)
-        data["issues"][0][rp.PROVENANCE_KEY]["patch_name"] = "campaign-fix-x.patch"
+        issue = data["issues"][0]
+        # Provenance cannot be pointed at a different file than the issue is.
+        issue[rp.PROVENANCE_KEY]["patch_name"] = "campaign-fix-x.patch"
+        with pytest.raises(rp.PatchRefusal, match="name different patches"):
+            _apply(repo, state_dir, issues_file, data, checks, tmp_path, dry_run=True)
+        # Even a consistent record is refused for an unsupported patch kind.
+        issue["verified_fix_patch"] = str(state_dir / "campaign-fix-x.patch")
         with pytest.raises(rp.PatchRefusal, match="does not identify a supported retained patch"):
             _apply(repo, state_dir, issues_file, data, checks, tmp_path, dry_run=True)
 
@@ -348,6 +451,7 @@ class TestDiscard:
             return rp.discard_retained(
                 state_dir=state_dir, issues_file=issues_file, issues_data=data,
                 selector="ISS-0", reason="wrong target", dry_run=dry_run,
+                workspace=tmp_path / "workspace", repo_name="fixture",
             )
 
         plan = _discard(True)
@@ -388,3 +492,21 @@ class TestLock:
             held.close()
         assert (repo / "app.py").read_text() == "value = 1\n"
         assert _events(state_dir) == []
+
+    def test_patch_lock_is_held_for_the_whole_operation(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(acceptance, "verify_fix_closed", _closed)
+        repo, state_dir, issues_file, data, checks, patch, base = _pending(tmp_path)
+        workspace = tmp_path / "workspace"
+        with rp.repo_lock(workspace, "fixture"):
+            # A second patch operation is refused, and so is a run: the phase
+            # locks stay held until the context exits.
+            with pytest.raises(rp.PatchRefusal, match="another patch operation"):
+                _apply(repo, state_dir, issues_file, data, checks, tmp_path)
+            probe = open(workspace / "locks" / "fixture-pr-cycle.lock", "a+")
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            probe.close()
+        probe = open(workspace / "locks" / "fixture-pr-cycle.lock", "a+")
+        fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        probe.close()
+        assert (repo / "app.py").read_text() == "value = 1\n"

@@ -383,6 +383,35 @@ class TestLocalMode:
         # The local detail never parses into a PR count.
         assert parse_pr_count(result.detail) == 0
 
+    def test_default_patch_dir_records_a_state_relative_patch(
+        self, tmp_path, make_finding, monkeypatch, plumbing, fake_acceptance
+    ):
+        """Without an artifact dir the batch patch lands under the repo state
+        directory, and provenance records it as a relative path that apply
+        can resolve and contain."""
+        from bluei.engine import retained_patches as rp
+
+        target = tmp_path / "state" / "batch-patches" / "batch-fix-x.patch"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"diff --git a/src/a.py b/src/a.py\n")
+        fake_acceptance["retain_result"] = target
+        monkeypatch.setattr(batch_pr, "apply_batch_fixes", _fake_apply())
+        batch = _make_batch(make_finding)
+        result = process_batch(
+            batch,
+            tmp_path / "repo",
+            _args(tmp_path, dry_run=False, live=False),
+            tmp_path / "run.log",
+            baseline_checks=BASELINE_CHECKS,
+            repo_baseline_results=REPO_BASELINE,
+        )
+        assert result.success is True
+        provenance = batch.issues[0]["fix_patch_provenance"]
+        assert provenance["patch_rel"] == "batch-patches/batch-fix-x.patch"
+        assert provenance["allow_unchanged_baseline_failures"] is False
+        assert provenance["discovery_scope"] == "repository"
+        assert rp.resolve_patch(tmp_path / "state", provenance) == fake_acceptance["retain_result"]
+
 
 class TestPublishMode:
     def test_dry_run_qualifies_retains_patch_then_simulates(

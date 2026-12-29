@@ -613,7 +613,8 @@ def test_patches_apply_commits_exact_bytes_and_resolves_the_issue(tmp_path):
     assert patch.exists()
     events = [json.loads(line) for line in
               (_state(ws, "ordinary-lib") / "retained_patch_events.jsonl").read_text().splitlines()]
-    assert [e["event"] for e in events] == ["apply-dry-run", "apply-started", "applied"]
+    # A dry run writes nothing; the two real decisions are on the ledger.
+    assert [e["event"] for e in events] == ["apply-started", "applied"]
     assert events[-1]["commit"] == head
 
     assert "No pending patches" in _patches_cmd(ws, "ordinary-lib", "patches-list-after", "list").stdout

@@ -84,8 +84,8 @@ def _parse(rest: list[str]) -> Optional[dict]:
     return options
 
 
-def _describe(issue: dict, pointer: str) -> dict:
-    provenance = issue.get("fix_patch_provenance") or {}
+def _describe(issue: dict, pointer: str, provenance_key: str) -> dict:
+    provenance = issue.get(provenance_key) or {}
     return {
         "issue_id": issue.get("id"),
         "finding_id": issue.get("finding_id"),
@@ -129,7 +129,7 @@ def _cmd_patches(name: str, passthrough: list[str]) -> int:
 
     if parsed["sub"] == "list":
         pending = rp.pending_issues(issues_data)
-        rows = [_describe(issue, rp.pointer(issue)) for issue in pending]
+        rows = [_describe(issue, rp.pointer(issue), rp.PROVENANCE_KEY) for issue in pending]
         if parsed["json"]:
             print(json.dumps(rows, indent=2, sort_keys=True))
         elif not rows:
@@ -151,16 +151,20 @@ def _cmd_patches(name: str, passthrough: list[str]) -> int:
     log_file = state_dir / "patches.log"
     try:
         if parsed["sub"] == "apply":
+            from bluei.engine.constants import repo_docs_index_path
+
             result = rp.apply_retained(
                 repo_path=Path(repo_config.path), repo_config=repo_config, repo_name=name,
                 state_dir=state_dir, workspace=config_mgr.workspace, issues_file=issues_file,
                 issues_data=issues_data, checks=checks, selector=parsed["selector"],
                 dry_run=not mutate, log_file=log_file,
+                docs_index_file=repo_docs_index_path(Path(repo_config.path)),
             )
         else:
             result = rp.discard_retained(
                 state_dir=state_dir, issues_file=issues_file, issues_data=issues_data,
                 selector=parsed["selector"], reason=parsed["reason"] or "", dry_run=not mutate,
+                workspace=config_mgr.workspace, repo_name=name,
             )
     except rp.PatchRefusal as exc:
         print(f"bluei: patches {parsed['sub']} refused: {exc.reason}", file=sys.stderr)

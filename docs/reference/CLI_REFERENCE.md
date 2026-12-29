@@ -34,7 +34,7 @@ four invocation patterns:
 
 ## Command Index
 
-All 30 commands sorted alphabetically:
+All 31 commands sorted alphabetically:
 
 | # | Command | Description |
 |---|---------|-------------|
@@ -880,52 +880,62 @@ from other commands (`--live`, `--fix-engine`, `--phase`, `--auto-approve`,
 | `apply <selector>` | Verify and apply the one patch the selector names (an issue id, a finding id or a patch file name). A batch patch is applied for every issue it covers. |
 | `discard <selector>` | Drop the pending pointer on every issue the patch covers; the issues stay open with your reason. |
 | `--dry-run` / `--no-dry-run` | Dry run is the default. `--no-dry-run` performs the apply or discard. |
-| `--reason <text>` | `discard`: recorded on the issue, in the per-repository ledger and in the help output of `list`. |
+| `--reason <text>` | `discard`: recorded under `discarded_fix_patches` on the issue and in the per-repository ledger. |
 
 **What `apply` verifies before touching anything** (each is a refusal, exit
 `2`, with the checkout untouched): the retention record exists (patches
 retained before it was introduced cannot be applied — discard them and run
 again), the patch is a regular file inside repository state whose bytes still
 match the digest recorded at retention, the configured checks are unchanged,
-the checkout is clean and at the recorded base commit, and `git apply --check`
-accepts the exact bytes.
+the checkout is clean and at the recorded base commit, and `git apply --check
+--index` accepts the exact bytes against both tree and index.
 
-**What `apply` does with `--no-dry-run`:** under the repository's run locks
-(it refuses while a cycle is in progress) it captures a full checkpoint of
-the checkout, proves the baseline with the configured checks, applies the
-exact retained bytes — never a regenerated diff — and runs the same
-acceptance gate as a repair: qualified checks, detector closure for every
-member finding, and an unchanged candidate. Any failure restores the checkout
-byte for byte and leaves the issues exactly as they were. On success it
-commits exactly the applied files locally (`bluei: apply retained patch
-<name> (<rule>)`; never pushes), marks every member issue `resolved_verified`
-with the commit (`applied_fix_patch`), and — only when `github.live_actions`
-is on — comments the verification summary on the source issue and closes it.
-The patch file stays as the audit artifact; a GitHub failure after a verified
-local apply is reported with exit `1` and never undoes the local state. The
-commit uses the checkout's own git identity; without one the apply is
-reported as failed with verified changes left uncommitted.
+**What `apply` does with `--no-dry-run`:** it holds the repository's patch
+lock and every run-phase lock for the whole operation (a cycle already running
+makes it refuse; a cycle that starts meanwhile is refused by its own lock),
+re-asserts that the checkout is still clean at the recorded base, captures a
+full checkpoint, proves the baseline with the configured checks under the
+validation policy recorded at retention (unchanged-baseline-failure tolerance
+and discovery scope), applies the exact retained bytes to tree and index —
+never a regenerated diff — refuses if anything is left outside the index, and
+runs the same acceptance gate as a repair: qualified checks, detector closure
+for every member finding, and an unchanged candidate. Any failure restores
+the checkout byte for byte and leaves the issues exactly as they were; a
+restore that itself fails keeps the backup, reports its path and records it.
+On success it commits exactly the applied files locally (`bluei: apply
+retained patch <name> (<rule>)`; never pushes), records the commit on the
+ledger, marks every member issue `resolved_verified` with the commit
+(`applied_fix_patch`), and — only when `github.live_actions` is on — comments
+the verification summary on the source issue and closes it. The patch file
+stays as the audit artifact. A failure after the commit (issue persistence or
+GitHub) is reported with exit `1`, keeps the commit and the local ledger
+entry, and never undoes the local state; the issue then stays pending and a
+repeated apply refuses because the checkout moved. The commit uses the
+checkout's own git identity; without one the apply is reported as failed with
+verified changes left uncommitted and the issue still pending.
 
 **What `discard` does:** clears the pointer, records the decision (patch,
 reason, time) under `discarded_fix_patches` on the issue, keeps the status
 `open` so the finding is eligible again on the next run, and never deletes
 the bytes or touches accepted evidence or the shared ledgers — nothing
 dangles and the decision is reversible by pointing an issue at the same file.
+A real discard holds the same locks while it rewrites the issues file.
 
 **Queue effect:** a verified apply moves its issues out of the actionable
 set, so a queue held at `open_issues_cap` admits new work on the next run; a
 discard frees nothing but makes the finding re-attemptable.
 
-**Ledger:** every decision (`apply-dry-run`, `apply-started`, `apply-failed`,
-`applied`, `discarded`) is appended to `retained_patch_events.jsonl` under the
-repository state directory.
+**Ledger:** every decision (`apply-started`, `apply-failed`, `applied`,
+`github-annotation-failed`, `discarded`) is appended to
+`retained_patch_events.jsonl` under the repository state directory; a dry run
+writes nothing.
 
 **Exit codes:**
 
 | Code | Meaning |
 |------|---------|
 | `0` | verified dry run; applied, verified and committed; discarded |
-| `1` | operational failure — apply, validation or rollback, the local commit, checkpoint cleanup, or the GitHub comment/close after a verified local apply (local state is kept) |
+| `1` | operational failure — apply, validation or rollback (including a restore that kept its backup), the local commit, checkpoint cleanup, or — after a verified local apply, with the commit kept and on the ledger — issue persistence or the GitHub comment/close |
 | `2` | usage error, unknown project, or refusal — drift (bytes, checks, base, dirty checkout), missing or legacy provenance, no configured checks, unqualified checks, or a cycle holding the repository lock |
 
 **Example:**

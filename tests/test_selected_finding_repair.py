@@ -521,6 +521,9 @@ class TestSelectedSingleModelAttempt:
         assert isinstance(provenance["base"], str) and provenance["base"]
         assert provenance["patch_sha256"] == hashlib.sha256(patch_path.read_bytes()).hexdigest()
         assert provenance["checks_sha256"] == checks_digest({"baseline": list(BASELINE_CMD)})
+        # The lane's validation policy is replayed by a later apply.
+        assert provenance["discovery_scope"] == "python"
+        assert provenance["allow_unchanged_baseline_failures"] is True
         assert any(call.args[0] == ["git", "diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD"]
                    for call in sub_run.call_args_list)
         assert str(sub_run.call_args.kwargs["cwd"]).startswith(str(ctx.worktree_root))

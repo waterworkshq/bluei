@@ -512,6 +512,10 @@ def process_batch(
                 base=candidate_base, checks=baseline_checks, prefix="batch-fix",
                 finding_ids=[f.finding_id for f in batch.findings],
                 issue_ids=[i.get("id") or i.get("finding_id") for i in batch.issues],
+                allow_unchanged_baseline_failures=getattr(
+                    args, "allow_unchanged_baseline_failures", False
+                ),
+                discovery_scope=getattr(args, "discovery_scope", "repository"),
             )
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             batch.status = BatchStatus.FAILED.value

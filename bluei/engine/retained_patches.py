@@ -28,8 +28,11 @@ POINTER_KEYS = ("verified_fix_patch", "selected_fix_patch")
 PATCH_PREFIXES = ("local-fix", "selected-fix", "batch-fix")
 MAX_PATCH_BYTES = 1 << 20
 EVENTS_FILE = "retained_patch_events.jsonl"
-# Run phases whose lock, when held, means a cycle is mutating this repository.
-RUN_LOCK_PHASES = ("orchestrated", "pr-cycle", "issue-cycle", "refactor-cycle", "review-merge")
+# Run phases whose lock, held for the whole patch operation, keeps a cycle from
+# mutating the checkout or issues.json concurrently (and refuses here if one
+# is already running).
+RUN_LOCK_PHASES = ("orchestrated", "pr-cycle", "issue-cycle", "refactor-cycle", "review-merge",
+                   "verify-only")
 
 
 class PatchRefusal(Exception):
@@ -57,6 +60,11 @@ def checks_digest(checks) -> str:
 
 def patch_sha256(path: Path) -> str:
     """Digest a retained patch: a regular, non-symlink file of at most 1 MiB."""
+    return hashlib.sha256(_read_patch(path)).hexdigest()
+
+
+def _read_patch(path: Path) -> bytes:
+    """Read a retained patch in bounds; refuse symlinks, non-files and oversize."""
     path = Path(path)
     if path.is_symlink() or not path.is_file():
         raise ValueError("retained patch unavailable")
@@ -64,18 +72,21 @@ def patch_sha256(path: Path) -> str:
         data = stream.read(MAX_PATCH_BYTES + 1)
     if len(data) > MAX_PATCH_BYTES:
         raise ValueError("retained patch exceeds bounded size")
-    return hashlib.sha256(data).hexdigest()
+    return data
 
 
 def build_provenance(*, patch_path: Path, state_dir: Optional[Path], base: Optional[str],
                      checks, prefix: str, finding_ids: Iterable[str],
-                     issue_ids: Iterable[Any]) -> Dict[str, Any]:
+                     issue_ids: Iterable[Any], allow_unchanged_baseline_failures: bool = True,
+                     discovery_scope: str = "repository") -> Dict[str, Any]:
     """Describe one retained patch so a later apply can verify it exactly.
 
     ``patch_rel`` is the patch's path under the repository state directory, or
     ``None`` when the patch was retained elsewhere (an explicit batch patch
     directory); apply refuses the latter rather than trust a path it cannot
-    contain. Raises ``ValueError`` when the patch cannot be read in bounds.
+    contain. The validation policy the run used is recorded so apply replays
+    the same gate rather than the default one. Raises ``ValueError`` when the
+    patch cannot be read in bounds.
     """
     if prefix not in PATCH_PREFIXES:
         raise ValueError("unsupported retained patch prefix")
@@ -96,6 +107,8 @@ def build_provenance(*, patch_path: Path, state_dir: Optional[Path], base: Optio
         "prefix": prefix,
         "finding_ids": sorted({str(f) for f in finding_ids if f}),
         "issue_ids": sorted({str(i) for i in issue_ids if i}),
+        "allow_unchanged_baseline_failures": bool(allow_unchanged_baseline_failures),
+        "discovery_scope": str(discovery_scope or "repository"),
         "retained_at": now_iso(),
     }
 
@@ -187,7 +200,7 @@ def verify_pending(*, repo_path: Path, state_dir: Path, checks, issues: list) ->
     Every check refuses without mutating anything: provenance present and
     complete, patch readable in bounds with the recorded digest, configured
     checks unchanged, checkout clean at the recorded base, and ``git apply
-    --check`` accepting the bytes.
+    --check --index`` accepting the bytes against both tree and index.
     """
     provenance = issues[0].get(PROVENANCE_KEY)
     if not isinstance(provenance, dict):
@@ -203,28 +216,39 @@ def verify_pending(*, repo_path: Path, state_dir: Path, checks, issues: list) ->
             raise PatchRefusal(f"provenance lacks {key}")
     if provenance["prefix"] not in PATCH_PREFIXES:
         raise PatchRefusal("unsupported retained patch prefix")
+    if provenance.get("patch_name") != Path(pointer(issues[0])).name:
+        raise PatchRefusal("the pending pointer and the recorded provenance name different patches")
     patch_path = resolve_patch(state_dir, provenance)
     try:
-        digest = patch_sha256(patch_path)
+        patch_bytes = _read_patch(patch_path)
     except ValueError as exc:
         raise PatchRefusal(str(exc)) from exc
-    if not secrets.compare_digest(digest, provenance["patch_sha256"]):
+    if not secrets.compare_digest(hashlib.sha256(patch_bytes).hexdigest(), provenance["patch_sha256"]):
         raise PatchRefusal("retained patch bytes changed since retention")
     if not checks:
         raise PatchRefusal("no configured checks; apply cannot qualify a repair")
     if not secrets.compare_digest(checks_digest(checks), provenance["checks_sha256"]):
-        raise PatchRefusal("configured checks changed since retention")
-    if not _checkout_clean(repo_path):
+        raise PatchRefusal(
+            "configured checks differ from the ones recorded at retention "
+            "(a run with an explicit --baseline-checks override cannot be replayed)"
+        )
+    try:
+        clean = _checkout_clean(repo_path)
+        head = _head(repo_path)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PatchRefusal(f"registered checkout unreadable: {exc}") from exc
+    if not clean:
         raise PatchRefusal("registered checkout is not clean")
-    head = _head(repo_path)
     if head != provenance["base"]:
         raise PatchRefusal(f"registered checkout moved: HEAD {head[:12]} != retained base {provenance['base'][:12]}")
-    patch_bytes = patch_path.read_bytes()
     try:
-        _git(repo_path, "apply", "--check", "--binary", "--whitespace=nowarn", "-", input_bytes=patch_bytes)
+        _git(repo_path, "apply", "--check", "--index", "--binary", "--whitespace=nowarn", "-",
+             input_bytes=patch_bytes)
     except subprocess.CalledProcessError as exc:
         detail = exc.stderr.decode(errors="replace").strip().splitlines()[:3]
         raise PatchRefusal("retained patch no longer applies: " + " | ".join(detail)) from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PatchRefusal(f"patch could not be checked against the checkout: {exc}") from exc
     return {
         "provenance": provenance, "patch_path": patch_path, "patch_bytes": patch_bytes,
         "head": head, "issues": issues,
@@ -249,10 +273,17 @@ def append_event(state_dir: Path, event: Dict[str, Any]) -> None:
 
 @contextmanager
 def repo_lock(workspace: Path, repo_name: str):
-    """Hold the repository's patch lock; refuse while a cycle holds a run lock."""
+    """Hold the repository's patch lock and every run lock for the duration.
+
+    A cycle that starts while an apply is running fails to take its own phase
+    lock and is refused by the runner; a cycle already running makes the
+    probe here fail and the patch operation refuse. Locks are advisory file
+    locks released by the OS if this process dies.
+    """
     lock_dir = Path(workspace) / "locks"
     lock_dir.mkdir(parents=True, exist_ok=True)
     handle = open(lock_dir / f"{repo_name}-patches.lock", "a+", encoding="utf-8")
+    held = []
     try:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -263,15 +294,20 @@ def repo_lock(workspace: Path, repo_name: str):
             try:
                 fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise PatchRefusal(f"a {phase} run is in progress for this repository") from None
-            finally:
                 probe.close()
+                raise PatchRefusal(f"a {phase} run is in progress for this repository") from None
+            held.append(probe)
         handle.seek(0)
         handle.truncate()
         handle.write(f"pid={os.getpid()} started_at={now_iso()}\n")
         handle.flush()
         yield
     finally:
+        for probe in reversed(held):
+            try:
+                fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+            finally:
+                probe.close()
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         finally:
@@ -302,23 +338,29 @@ def _findings_for(issues: list) -> list:
 
 def _commit_patch_files(repo_path: Path, provenance: Dict[str, Any], findings: list) -> str:
     """Commit exactly the applied files locally; never push."""
-    changed = [p for p in _git(repo_path, "diff", "--name-only", "-z", "HEAD").stdout.split(b"\0") if p]
+    changed = [os.fsdecode(p) for p in
+               _git(repo_path, "diff", "--name-only", "-z", "HEAD").stdout.split(b"\0") if p]
     if not changed:
         raise PatchOperationError("applied patch left no tracked change to commit")
-    paths = [p.decode() for p in changed]
-    _git(repo_path, "add", "--", *paths)
-    summary = ", ".join(sorted({f.rule for f in findings}))
-    message = f"bluei: apply retained patch {provenance['patch_name']} ({summary})"
+    # The patch was applied with --index, so every path it touched is already
+    # staged; adding by name is a no-op guard against anything unstaged.
+    _git(repo_path, "add", "--", *changed)
+    rules = ", ".join(sorted({f.rule for f in findings}))
+    message = f"bluei: apply retained patch {provenance['patch_name']} ({rules})"
     try:
         _git(repo_path, "commit", "-q", "-m", message)
-    except subprocess.CalledProcessError as exc:
-        detail = exc.stderr.decode(errors="replace").strip().splitlines()[:3]
-        raise PatchOperationError("local commit failed: " + " | ".join(detail)) from exc
+    except subprocess.SubprocessError as exc:
+        detail = getattr(exc, "stderr", b"") or b""
+        lines = detail.decode(errors="replace").strip().splitlines()[:3]
+        raise PatchOperationError(
+            "local commit failed (the checkout keeps the verified changes uncommitted and "
+            "the issue stays pending): " + " | ".join(lines or [str(exc)])
+        ) from exc
     return _head(repo_path)
 
 
-def _annotate_github(repo_path: Path, repo_config, issue: Dict[str, Any], provenance: Dict[str, Any],
-                     findings: list, commit: str) -> Optional[str]:
+def _annotate_github(repo_path: Path, repo_config, issue: Dict[str, Any],
+                     provenance: Dict[str, Any], commit: str) -> Optional[str]:
     """Comment the verification summary and close the source issue when live."""
     github = issue.get("github") or {}
     number = github.get("issue_number")
@@ -327,6 +369,10 @@ def _annotate_github(repo_path: Path, repo_config, issue: Dict[str, Any], proven
     from bluei.engine.gh.issue_ops import gh_issue_close
     from bluei.engine.gh.repo import get_origin_url, parse_github_repo
 
+    try:
+        int(number)
+    except (TypeError, ValueError):
+        return f"github annotation skipped: malformed issue number {number!r}"
     try:
         owner, name = parse_github_repo(get_origin_url(Path(repo_path)))
     except Exception as exc:
@@ -343,14 +389,16 @@ def _annotate_github(repo_path: Path, repo_config, issue: Dict[str, Any], proven
 
 def apply_retained(*, repo_path: Path, repo_config, repo_name: str, state_dir: Path, workspace: Path,
                    issues_file: Path, issues_data: Dict[str, Any], checks, selector: str, dry_run: bool,
-                   log_file: Path) -> Dict[str, Any]:
+                   log_file: Path, docs_index_file: Optional[Path] = None) -> Dict[str, Any]:
     """Apply the exact retained bytes to the registered checkout and verify them.
 
-    Dry-run verifies and stops. Otherwise: checkpoint the checkout, prove the
-    baseline, apply the bytes, run the shared acceptance gate (qualified
-    checks, closure for every member, unchanged candidate), commit exactly the
-    applied files locally, then record the outcome. Any failure restores the
-    checkout and leaves the issues exactly as they were.
+    Dry-run verifies and stops, writing nothing. Otherwise: under the
+    repository's run locks, checkpoint the checkout, prove the baseline with
+    the recorded policy, apply the bytes to tree and index, run the shared
+    acceptance gate (qualified checks, closure for every member, unchanged
+    candidate), commit exactly the applied files locally, then record the
+    outcome. Any failure restores the checkout and leaves the issues exactly
+    as they were.
     """
     from bluei.engine.cascade import default_checkpoint_dir
     from bluei.engine.issue_lifecycle import set_issue_status
@@ -364,71 +412,94 @@ def apply_retained(*, repo_path: Path, repo_config, repo_name: str, state_dir: P
     issues = select_pending(issues_data, selector)
     verified = verify_pending(repo_path=repo_path, state_dir=state_dir, checks=checks, issues=issues)
     provenance, patch_bytes = verified["provenance"], verified["patch_bytes"]
-    findings = _findings_for(issues)
     base = verified["head"]
+    findings = _findings_for(issues)
+    policy = {
+        "allow_unchanged_baseline_failures": bool(provenance.get("allow_unchanged_baseline_failures", True)),
+        "discovery_scope": str(provenance.get("discovery_scope", "repository")),
+    }
     summary = {
         "patch_name": provenance["patch_name"], "patch_sha256": provenance["patch_sha256"],
         "finding_ids": [f.finding_id for f in findings], "rules": sorted({f.rule for f in findings}),
         "base": base, "dry_run": bool(dry_run),
     }
     if dry_run:
-        append_event(state_dir, {"event": "apply-dry-run", **summary})
         return {**summary, "applied": False}
 
     def _record(event: str, **extra) -> None:
         append_event(state_dir, {"event": event, **summary, **extra})
 
     with repo_lock(workspace, repo_name):
+        # Re-assert the preconditions the lock now makes stable: nothing may
+        # have touched the checkout between verification and the checkpoint.
+        if not _checkout_clean(repo_path):
+            raise PatchRefusal("registered checkout is not clean")
+        if _head(repo_path) != base:
+            raise PatchRefusal("registered checkout moved after verification")
         try:
             checkpoint = capture_checkpoint(repo_path, default_checkpoint_dir())
         except (CheckpointError, OSError, ValueError, subprocess.SubprocessError) as exc:
             raise PatchRefusal(f"checkpoint unavailable: {exc}") from exc
+        restored = False
+
+        def _restore_and_release() -> None:
+            nonlocal restored
+            restore_checkpoint(checkpoint)
+            restored = True
+            discard_checkpoint(checkpoint)
+
         try:
-            restored = False
-
-            def _restore_and_release() -> None:
-                nonlocal restored
-                restore_checkpoint(checkpoint)
-                restored = True
-                discard_checkpoint(checkpoint)
-
-            try:
-                baseline, gate = prepare_baseline(
-                    worktree_path=repo_path, source_repo=repo_path, checks=checks,
-                    repo_baseline_results={}, allow_unchanged_baseline_failures=True,
-                    log_file=log_file,
-                )
-                if not gate.get("passed") or not gate.get("qualified"):
-                    raise PatchRefusal(f"baseline unqualified: {gate.get('message', '')}")
-                _record("apply-started")
-                _git(repo_path, "apply", "--binary", "--whitespace=nowarn", "-", input_bytes=patch_bytes)
-                max_files, max_loc = _scope_limits(repo_config)
-                verdict = validate_candidate(
-                    worktree_path=repo_path, source_repo=repo_path, candidate_base=base,
-                    findings=findings, checks=checks, baseline_results=baseline,
-                    allow_unchanged_baseline_failures=True, max_files_changed=max_files,
-                    max_loc_diff=max_loc, log_file=log_file,
-                )
-                if not verdict.get("passed") or not verdict.get("qualified"):
-                    raise PatchRefusal(f"applied candidate not accepted: {verdict.get('message', '')}")
-            except BaseException as exc:
-                # Includes KeyboardInterrupt/SystemExit: restore unless already
-                # restored or the failed restore retained its backup.
-                if not restored and not checkpoint.retained:
+            baseline, gate = prepare_baseline(
+                worktree_path=repo_path, source_repo=repo_path, checks=checks,
+                repo_baseline_results={},
+                allow_unchanged_baseline_failures=policy["allow_unchanged_baseline_failures"],
+                log_file=log_file,
+            )
+            if not gate.get("passed") or not gate.get("qualified"):
+                raise PatchRefusal(f"baseline unqualified: {gate.get('message', '')}")
+            _record("apply-started")
+            _git(repo_path, "apply", "--index", "--binary", "--whitespace=nowarn", "-", input_bytes=patch_bytes)
+            if any(line.startswith(b"??") for line in
+                   _git(repo_path, "status", "--porcelain=v1", "--untracked-files=all").stdout.splitlines()):
+                raise PatchRefusal("applied patch left files outside the index")
+            max_files, max_loc = _scope_limits(repo_config)
+            verdict = validate_candidate(
+                worktree_path=repo_path, source_repo=repo_path, candidate_base=base,
+                findings=findings, checks=checks, baseline_results=baseline,
+                max_files_changed=max_files, max_loc_diff=max_loc, log_file=log_file,
+                docs_index_file=docs_index_file, **policy,
+            )
+            if not verdict.get("passed") or not verdict.get("qualified"):
+                raise PatchRefusal(f"applied candidate not accepted: {verdict.get('message', '')}")
+        except BaseException as exc:
+            # Includes KeyboardInterrupt/SystemExit: restore unless already
+            # restored or the failed restore retained its backup. A restore
+            # that fails is still recorded, with the backup left in place.
+            restore_error = None
+            if not restored and not checkpoint.retained:
+                try:
                     _restore_and_release()
-                reason = exc.reason if isinstance(exc, PatchRefusal) else f"{type(exc).__name__}: {exc}"
-                _record("apply-failed", reason=reason, restored=restored or not checkpoint.retained)
-                if isinstance(exc, PatchRefusal):
-                    raise
-                if isinstance(exc, Exception):
-                    raise PatchOperationError(f"apply failed and the checkout was restored: {reason}") from exc
-                raise
-            try:
-                discard_checkpoint(checkpoint)
-            except OSError as exc:
-                raise CheckpointError(
-                    f"applied and verified, but checkpoint cleanup failed; stop: {checkpoint.backup_dir}"
+                except BaseException as restore_exc:
+                    restore_error = f"{type(restore_exc).__name__}: {restore_exc}"
+            reason = exc.reason if isinstance(exc, PatchRefusal) else f"{type(exc).__name__}: {exc}"
+            _record("apply-failed", reason=reason, restored=restored or not checkpoint.retained,
+                    restore_error=restore_error, backup_dir=str(checkpoint.backup_dir) if restore_error else None)
+            if restore_error is not None:
+                raise PatchOperationError(
+                    f"apply failed ({reason}) and the checkout could not be restored; "
+                    f"backup kept at {checkpoint.backup_dir}: {restore_error}"
                 ) from exc
+            if isinstance(exc, PatchRefusal):
+                raise
+            if isinstance(exc, Exception):
+                raise PatchOperationError(f"apply failed and the checkout was restored: {reason}") from exc
+            raise
+        try:
+            discard_checkpoint(checkpoint)
+        except OSError as exc:
+            raise CheckpointError(
+                f"applied and verified, but checkpoint cleanup failed; stop: {checkpoint.backup_dir}"
+            ) from exc
         finally:
             # Release the pinned git directory descriptor on every path,
             # including a refused baseline or a restore that kept its backup.
@@ -436,10 +507,12 @@ def apply_retained(*, repo_path: Path, repo_config, repo_name: str, state_dir: P
                 os.close(checkpoint.git_dir_fd)
                 checkpoint.git_dir_fd = None
 
-        # The checkout now holds verified bytes. Commit them, then persist the
-        # outcome; a commit failure leaves verified uncommitted changes and is
-        # reported, never rolled back from a disposed checkpoint.
+        # The checkout now holds verified bytes. Commit them and record that
+        # fact before any further bookkeeping: a persistence or GitHub failure
+        # after this point is reported with the commit already on the ledger,
+        # the issue left pending and the patch still in place.
         commit = _commit_patch_files(repo_path, provenance, findings)
+        _record("applied", commit=commit)
         for issue in issues:
             issue["applied_fix_patch"] = {
                 "patch_name": provenance["patch_name"], "patch_sha256": provenance["patch_sha256"],
@@ -451,10 +524,11 @@ def apply_retained(*, repo_path: Path, repo_config, repo_name: str, state_dir: P
             set_issue_status(issue, "resolved_verified", f"retained patch applied in {commit[:12]} after verification")
         save_issues(issues_file, issues_data)
         remote_note = None
-        for issue, finding in zip(issues, findings):
-            note = _annotate_github(repo_path, repo_config, issue, provenance, [finding], commit)
-            remote_note = remote_note or note
-        _record("applied", commit=commit, github=remote_note or "ok")
+        for issue in issues:
+            note = _annotate_github(repo_path, repo_config, issue, provenance, commit)
+            if note:
+                remote_note = remote_note or note
+                _record("github-annotation-failed", issue_id=str(issue.get("finding_id")), note=note)
         return {**summary, "applied": True, "commit": commit, "github": remote_note}
 
 
@@ -463,12 +537,15 @@ def apply_retained(*, repo_path: Path, repo_config, repo_name: str, state_dir: P
 # ---------------------------------------------------------------------------
 
 def discard_retained(*, state_dir: Path, issues_file: Path, issues_data: Dict[str, Any],
-                     selector: str, reason: str, dry_run: bool) -> Dict[str, Any]:
+                     selector: str, reason: str, dry_run: bool, workspace: Optional[Path] = None,
+                     repo_name: str = "") -> Dict[str, Any]:
     """Drop the pending pointer; keep the issue open and the patch bytes intact.
 
     Accepted evidence and the shared ledgers are never touched: a discarded
     patch stays readable wherever it is referenced, and discarding is
-    reversible by re-pointing an issue at the same file.
+    reversible by re-pointing an issue at the same file. A dry run writes
+    nothing; a real discard holds the repository's run locks while it
+    rewrites the issues file.
     """
     from bluei.engine.issue_lifecycle import set_issue_status
     from bluei.engine.state import save_issues
@@ -485,20 +562,27 @@ def discard_retained(*, state_dir: Path, issues_file: Path, issues_data: Dict[st
     }
     if dry_run:
         return {**summary, "discarded": False}
-    append_event(state_dir, {"event": "discarded", **summary})
-    for issue in issues:
-        record = {
-            "patch": pointer(issue), "patch_name": patch_name,
-            "patch_sha256": provenance.get("patch_sha256"), "reason": summary["reason"],
-            "discarded_at": now_iso(),
-        }
-        issue.setdefault("discarded_fix_patches", []).append(record)
-        for key in POINTER_KEYS:
-            issue.pop(key, None)
-        issue.pop(PROVENANCE_KEY, None)
-        set_issue_status(
-            issue, "open",
-            "retained patch discarded by operator" + (f": {summary['reason']}" if summary["reason"] else ""),
-        )
-    save_issues(issues_file, issues_data)
-    return {**summary, "discarded": True}
+
+    def _discard() -> Dict[str, Any]:
+        append_event(state_dir, {"event": "discarded", **{k: v for k, v in summary.items() if k != "dry_run"}})
+        for issue in issues:
+            record = {
+                "patch": pointer(issue), "patch_name": patch_name,
+                "patch_sha256": provenance.get("patch_sha256"), "reason": summary["reason"],
+                "discarded_at": now_iso(),
+            }
+            issue.setdefault("discarded_fix_patches", []).append(record)
+            for key in POINTER_KEYS:
+                issue.pop(key, None)
+            issue.pop(PROVENANCE_KEY, None)
+            set_issue_status(
+                issue, "open",
+                "retained patch discarded by operator" + (f": {summary['reason']}" if summary["reason"] else ""),
+            )
+        save_issues(issues_file, issues_data)
+        return {**summary, "discarded": True}
+
+    if workspace is not None and repo_name:
+        with repo_lock(workspace, repo_name):
+            return _discard()
+    return _discard()
