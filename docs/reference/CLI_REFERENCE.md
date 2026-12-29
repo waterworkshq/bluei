@@ -935,7 +935,7 @@ writes nothing.
 | Code | Meaning |
 |------|---------|
 | `0` | verified dry run; applied, verified and committed; discarded |
-| `1` | operational failure — apply, validation or rollback (including a restore that kept its backup), the local commit, checkpoint cleanup, or — after a verified local apply, with the commit kept and on the ledger — issue persistence or the GitHub comment/close |
+| `1` | operational failure — apply, validation or rollback (including a restore that kept its backup), the local commit, checkpoint cleanup, or — after a verified local apply, with the commit kept and on the ledger — issue persistence or the GitHub comment/close, or a missing project name (named-project convention) |
 | `2` | usage error, unknown project, or refusal — drift (bytes, checks, base, dirty checkout), missing or legacy provenance, no configured checks, unqualified checks, or a cycle holding the repository lock |
 
 **Example:**
