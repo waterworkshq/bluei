@@ -404,9 +404,10 @@ def _load_issues_raw(path: Path) -> Any:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        # ValueError covers JSONDecodeError and UnicodeDecodeError: a file
-        # that cannot be read as JSON contributes no issues, not a crash.
-        return {"issues": []}
+        # ValueError covers JSONDecodeError and UnicodeDecodeError. A file
+        # that cannot be read is reported as skipped, never as a valid
+        # empty issue set.
+        return {"issues": None}
     return data
 
 

@@ -971,6 +971,8 @@ def test_load_outcome_funnel_tolerates_unreadable_issues_json(tmp_path, payload)
     assert result["stages"]["discovered"] == 1
     assert result["stages"]["admitted"] == 0
     assert result["sources"]["issues.json"]["present"] is True
+    # Unreadable is reported, not mistaken for a valid empty issue set.
+    assert result["sources"]["issues.json"]["skipped"] == 1
     assert "Outcome Funnel" in render_funnel_text(result)
 
 
