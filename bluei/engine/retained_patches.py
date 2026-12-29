@@ -502,8 +502,14 @@ def _apply_retained(*, repo_path: Path, repo_config, repo_name: str, state_dir: 
     if dry_run:
         return {**summary, "applied": False}
 
-    def _record(event: str, **extra) -> None:
-        append_event(state_dir, {"event": event, **summary, **extra})
+    def _record(event: str, **extra) -> Optional[str]:
+        """Append to the ledger; return the error instead of raising, so a
+        ledger failure can never mask the outcome it is recording."""
+        try:
+            append_event(state_dir, {"event": event, **summary, **extra})
+            return None
+        except Exception as exc:
+            return f"{type(exc).__name__}: {exc}"
 
     with repo_lock(workspace, repo_name):
         # Re-assert the preconditions the lock now makes stable: nothing may
@@ -527,7 +533,11 @@ def _apply_retained(*, repo_path: Path, repo_config, repo_name: str, state_dir: 
                 )
                 if not gate.get("passed") or not gate.get("qualified"):
                     raise PatchRefusal(f"baseline unqualified: {gate.get('message', '')}")
-                _record("apply-started")
+                started_error = _record("apply-started")
+                if started_error:
+                    # Write-ahead: never mutate the checkout without the
+                    # intent on the ledger.
+                    raise PatchOperationError(f"ledger write failed before applying: {started_error}")
                 _git(repo_path, "apply", "--index", "--binary", "--whitespace=nowarn", "-", input_bytes=patch_bytes)
                 if any(line.startswith(b"??") for line in
                        _git(repo_path, "status", "--porcelain=v1", "--untracked-files=all").stdout.splitlines()):
@@ -556,30 +566,35 @@ def _apply_retained(*, repo_path: Path, repo_config, repo_name: str, state_dir: 
                     if restored:
                         try:
                             discard_checkpoint(checkpoint)
-                        except OSError as cleanup_exc:
+                        except (OSError, CheckpointError) as cleanup_exc:
                             cleanup_error = f"{type(cleanup_exc).__name__}: {cleanup_exc}"
                 reason = exc.reason if isinstance(exc, PatchRefusal) else f"{type(exc).__name__}: {exc}"
-                _record("apply-failed", reason=reason, restored=restored or not checkpoint.retained,
-                        restore_error=restore_error, cleanup_error=cleanup_error,
-                        backup_dir=str(checkpoint.backup_dir) if (restore_error or cleanup_error) else None)
+                ledger_error = _record(
+                    "apply-failed", reason=reason, restored=restored or not checkpoint.retained,
+                    restore_error=restore_error, cleanup_error=cleanup_error,
+                    backup_dir=str(checkpoint.backup_dir) if (restore_error or cleanup_error) else None)
+                ledger_note = f"; additionally the ledger write failed: {ledger_error}" if ledger_error else ""
+                if not isinstance(exc, Exception):
+                    raise  # KeyboardInterrupt/SystemExit: the ledger got its chance
                 if restore_error is not None:
                     raise PatchOperationError(
                         f"apply failed ({reason}) and the checkout could not be restored; "
-                        f"backup kept at {checkpoint.backup_dir}: {restore_error}"
+                        f"backup kept at {checkpoint.backup_dir}: {restore_error}{ledger_note}"
                     ) from exc
                 if cleanup_error is not None:
                     raise PatchOperationError(
                         f"apply failed ({reason}) and the checkout was restored, but the checkpoint "
-                        f"cleanup failed; stop before further work, backup kept at {checkpoint.backup_dir}: {cleanup_error}"
+                        f"cleanup failed; stop before further work, backup kept at {checkpoint.backup_dir}: "
+                        f"{cleanup_error}{ledger_note}"
                     ) from exc
+                if ledger_note:
+                    raise PatchOperationError(f"apply failed ({reason}){ledger_note}") from exc
                 if isinstance(exc, PatchRefusal):
                     raise
-                if isinstance(exc, Exception):
-                    raise PatchOperationError(f"apply failed and the checkout was restored: {reason}") from exc
-                raise
+                raise PatchOperationError(f"apply failed and the checkout was restored: {reason}") from exc
             try:
                 discard_checkpoint(checkpoint)
-            except OSError as exc:
+            except (OSError, CheckpointError) as exc:
                 raise CheckpointError(
                     f"applied and verified, but checkpoint cleanup failed; stop: {checkpoint.backup_dir}"
                 ) from exc
@@ -595,7 +610,9 @@ def _apply_retained(*, repo_path: Path, repo_config, repo_name: str, state_dir: 
         # after this point is reported with the commit already on the ledger,
         # the issue left pending and the patch still in place.
         commit = _commit_patch_files(repo_path, provenance, findings)
-        _record("applied", commit=commit)
+        # Best-effort from here on: the commit exists, and a ledger failure
+        # must not stop the issues from being persisted or be hidden.
+        ledger_error = _record("applied", commit=commit)
         for issue in issues:
             issue["applied_fix_patch"] = {
                 "patch_name": provenance["patch_name"], "patch_sha256": provenance["patch_sha256"],
@@ -611,8 +628,10 @@ def _apply_retained(*, repo_path: Path, repo_config, repo_name: str, state_dir: 
             note = _annotate_github(repo_path, repo_config, issue, provenance, commit)
             if note:
                 remote_note = remote_note or note
-                _record("github-annotation-failed", issue_id=str(issue.get("finding_id")), note=note)
-        return {**summary, "applied": True, "commit": commit, "github": remote_note}
+                ledger_error = ledger_error or _record(
+                    "github-annotation-failed", issue_id=str(issue.get("finding_id")), note=note)
+        return {**summary, "applied": True, "commit": commit, "github": remote_note,
+                "ledger_error": ledger_error}
 
 
 # ---------------------------------------------------------------------------
@@ -666,8 +685,12 @@ def discard_retained(*, state_dir: Path, issues_file: Path, issues_data: Dict[st
                 "retained patch discarded by operator" + (f": {summary['reason']}" if summary["reason"] else ""),
             )
         save_issues(issues_file, issues_data)
-        append_event(state_dir, {"event": "discarded", **decision})
-        return {**summary, "discarded": True}
+        ledger_error = None
+        try:
+            append_event(state_dir, {"event": "discarded", **decision})
+        except Exception as exc:  # already persisted; the ledger gap is reported, not fatal
+            ledger_error = f"{type(exc).__name__}: {exc}"
+        return {**summary, "discarded": True, "ledger_error": ledger_error}
 
     if workspace is not None and repo_name:
         with repo_lock(workspace, repo_name):

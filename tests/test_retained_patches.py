@@ -394,7 +394,8 @@ class TestApply:
         repo, state_dir, issues_file, data, checks, patch, base = _pending(tmp_path)
 
         def flaky_discard(checkpoint):
-            raise OSError("backup dir busy")
+            # The real cleanup wraps its OSError in a CheckpointError.
+            raise wc.CheckpointError("backup dir busy")
 
         monkeypatch.setattr(wc, "discard_checkpoint", flaky_discard)
         monkeypatch.setattr(acceptance, "verify_fix_closed",
@@ -405,11 +406,74 @@ class TestApply:
         assert events[-1]["event"] == "apply-failed"
         assert events[-1]["restored"] is True
         assert events[-1]["restore_error"] is None
-        assert "OSError" in events[-1]["cleanup_error"]
+        assert "CheckpointError" in events[-1]["cleanup_error"]
         assert events[-1]["backup_dir"]
         # The checkout itself is back to the pristine base.
         assert (repo / "app.py").read_text() == "value = 1\n"
         assert _git(repo, "status", "--porcelain").stdout == b""
+
+    def _failing_ledger(self, monkeypatch, *, only_event=None):
+        real_append = rp.append_event
+
+        def flaky(state_dir, event):
+            if only_event is None or event.get("event") == only_event:
+                raise OSError("ledger disk full")
+            return real_append(state_dir, event)
+
+        monkeypatch.setattr(rp, "append_event", flaky)
+
+    def test_ledger_failure_before_applying_mutates_nothing(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(acceptance, "verify_fix_closed", _closed)
+        repo, state_dir, issues_file, data, checks, patch, base = _pending(tmp_path)
+        self._failing_ledger(monkeypatch, only_event="apply-started")
+        with pytest.raises(rp.PatchOperationError, match="ledger write failed before applying"):
+            _apply(repo, state_dir, issues_file, data, checks, tmp_path)
+        assert (repo / "app.py").read_text() == "value = 1\n"
+        assert _git(repo, "status", "--porcelain").stdout == b""
+        # Nothing was applied; the refusal itself still reached the ledger.
+        assert [e["event"] for e in _events(state_dir)] == ["apply-failed"]
+
+    def test_ledger_failure_after_the_commit_is_reported_not_hidden(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(acceptance, "verify_fix_closed", _closed)
+        repo, state_dir, issues_file, data, checks, patch, base = _pending(tmp_path)
+        self._failing_ledger(monkeypatch, only_event="applied")
+        result = _apply(repo, state_dir, issues_file, data, checks, tmp_path)
+        assert result["applied"] is True and "ledger disk full" in result["ledger_error"]
+        # The commit and the issue state are kept regardless of the ledger.
+        from bluei.engine.state import load_issues
+
+        issue = load_issues(issues_file)["issues"][0]
+        assert issue["status"] == "resolved_verified"
+        assert issue["applied_fix_patch"]["commit"] == result["commit"]
+        assert [e["event"] for e in _events(state_dir)] == ["apply-started"]
+
+    def test_ledger_failure_in_the_failure_handler_does_not_mask_the_apply_failure(
+        self, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        repo, state_dir, issues_file, data, checks, patch, base = _pending(tmp_path)
+        self._failing_ledger(monkeypatch, only_event="apply-failed")
+        monkeypatch.setattr(acceptance, "verify_fix_closed",
+                            lambda *a, **k: SimpleNamespace(is_closed=False))
+        with pytest.raises(rp.PatchOperationError, match="detector-still-firing.*ledger write failed"):
+            _apply(repo, state_dir, issues_file, data, checks, tmp_path)
+        assert (repo / "app.py").read_text() == "value = 1\n"
+        assert [e["event"] for e in _events(state_dir)] == ["apply-started"]
+
+    def test_discard_completion_ledger_failure_is_reported_with_success(self, tmp_path, monkeypatch):
+        repo, state_dir, issues_file, data, checks, patch, base = _pending(tmp_path)
+        self._failing_ledger(monkeypatch, only_event="discarded")
+        result = rp.discard_retained(
+            state_dir=state_dir, issues_file=issues_file, issues_data=data,
+            selector="f0", reason="", dry_run=False,
+        )
+        assert result["discarded"] is True and "ledger disk full" in result["ledger_error"]
+        from bluei.engine.state import load_issues
+
+        issue = load_issues(issues_file)["issues"][0]
+        assert "verified_fix_patch" not in issue
+        assert [e["event"] for e in _events(state_dir)] == ["discard-started"]
 
 
 class TestApplyRefusals:

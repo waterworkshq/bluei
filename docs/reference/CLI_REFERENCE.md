@@ -937,7 +937,9 @@ discard frees nothing but makes the finding re-attemptable.
 `github-annotation-failed`, `discard-started`, `discarded`) is appended to
 `retained_patch_events.jsonl` under the repository state directory — intent
 first, the completed decision only once it is persisted; a dry run writes
-nothing.
+nothing. A ledger failure before applying refuses before any mutation; after
+the commit it is reported (exit `1`) with the commit and issue state kept;
+after a persisted discard it is a warning (exit `0`).
 
 **Exit codes:**
 

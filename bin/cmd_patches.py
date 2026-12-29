@@ -183,6 +183,10 @@ def _cmd_patches(name: str, passthrough: list[str]) -> int:
             return EXIT_OK
         print(f"Applied {result['patch_name']} in commit {result['commit'][:12]}; "
               f"{len(result['finding_ids'])} issue(s) resolved_verified: {members}.")
+        if result.get("ledger_error"):
+            print(f"bluei: the ledger could not record the outcome ({result['ledger_error']}); "
+                  f"the commit and the issue state are kept", file=sys.stderr)
+            return EXIT_FAILED
         if result.get("github"):
             print(f"bluei: {result['github']}", file=sys.stderr)
             return EXIT_FAILED
@@ -194,6 +198,9 @@ def _cmd_patches(name: str, passthrough: list[str]) -> int:
         return EXIT_OK
     print(f"Discarded {result['patch_name']} for {len(result['finding_ids'])} issue(s): {members}; "
           f"the issues stay open and the patch bytes are kept.")
+    if result.get("ledger_error"):
+        print(f"bluei: the discard is persisted but the ledger could not record its completion "
+              f"({result['ledger_error']})", file=sys.stderr)
     return EXIT_OK
 
 
