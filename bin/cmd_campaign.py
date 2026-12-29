@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 from typing import List
 
@@ -103,7 +104,11 @@ def _cmd_campaign(rest: list[str]) -> int:
         return 1
 
     from bluei.campaigns.planner import CampaignPlanner
-    from bluei.campaigns.recovery import CampaignRecoveryError, reconcile_campaign
+    from bluei.campaigns.recovery import (
+        RECOVERY_EVENT,
+        CampaignRecoveryError,
+        reconcile_campaign,
+    )
     from bluei.campaigns.state import CampaignStateManager
     from bluei.app.config import ConfigManager
     from bluei.app.state import StateManager
@@ -135,10 +140,24 @@ def _cmd_campaign(rest: list[str]) -> int:
         except FileNotFoundError:
             print(f"bluei: campaign '{campaign_id}' not found.", file=sys.stderr)
             return 1
-        try:
-            last_event = campaign_store.last_event(campaign_id)
-        except UnicodeDecodeError:
-            last_event = {"event": "(event log unreadable)"}
+        events_file = campaign_store.campaigns_dir / campaign_id / "events.jsonl"
+        if os.path.islink(events_file):
+            last_event = None
+        else:
+            try:
+                events = campaign_store.events(campaign_id)
+            except UnicodeDecodeError:
+                last_event = {"event": "(event log unreadable)"}
+            else:
+                last_event = next(
+                    (
+                        event
+                        for event in reversed(events)
+                        if isinstance(event, dict)
+                        and event.get("event") != RECOVERY_EVENT
+                    ),
+                    None,
+                )
         lock_path = campaign_store.campaigns_dir / campaign_id / "campaign.lock"
         if os.path.lexists(lock_path):
             _print_campaign_status(
@@ -262,10 +281,10 @@ def _cmd_campaign(rest: list[str]) -> int:
             return 2
         except FileNotFoundError as exc:
             campaign_file = campaign_store.campaigns_dir / campaign_id / "campaign.json"
-            if not campaign_file.exists():
+            if exc.filename is not None and Path(str(exc.filename)) == campaign_file:
                 print(f"bluei: campaign '{campaign_id}' not found.", file=sys.stderr)
             else:
-                print(f"bluei: campaign recovery failed: {exc}", file=sys.stderr)
+                print(f"bluei: {exc}", file=sys.stderr)
             return 1
         except ValueError as exc:
             print(f"bluei: {exc}", file=sys.stderr)
@@ -308,31 +327,40 @@ def _cmd_campaign(rest: list[str]) -> int:
             )
             print(f"Paused: {campaign_id}")
         elif subcmd == "resume":
-            lock_path = campaign_store.campaigns_dir / campaign_id / "campaign.lock"
-            if os.path.lexists(lock_path):
-                print(
-                    f"bluei: refusing to resume campaign '{campaign_id}': "
-                    "campaign lock held",
-                    file=sys.stderr,
-                )
-                print("Recovery: skipped (campaign lock held)", file=sys.stderr)
-                return 2
-            try:
-                report = reconcile_campaign(
-                    campaign_store, campaign_id, record_event=True
-                )
-            except OSError as exc:
-                print(f"bluei: campaign recovery failed: {exc}", file=sys.stderr)
-                return 1
-            if report.has_inconsistencies:
-                _print_recovery_refusal("resume", report)
-                return 2
-            if campaign.status in {CampaignStatus.completed, CampaignStatus.aborted}:
-                print(
-                    f"bluei: cannot resume {campaign.status} campaign.", file=sys.stderr
-                )
-                return 1
-            _resume_campaign(campaign_store, campaign)
+            from bluei.campaigns.executor import campaign_lock
+
+            with ExitStack() as lock_stack:
+                try:
+                    lock_stack.enter_context(campaign_lock(campaign_store, campaign_id))
+                except RuntimeError:
+                    print(
+                        "bluei: campaign is already running (lock held); resume refused",
+                        file=sys.stderr,
+                    )
+                    print("Recovery: skipped (campaign lock held)", file=sys.stderr)
+                    return 2
+                try:
+                    campaign = campaign_store.load(campaign_id)
+                except FileNotFoundError:
+                    print(f"bluei: campaign '{campaign_id}' not found.", file=sys.stderr)
+                    return 1
+                try:
+                    report = reconcile_campaign(
+                        campaign_store, campaign_id, record_event=True
+                    )
+                except OSError as exc:
+                    print(f"bluei: campaign recovery failed: {exc}", file=sys.stderr)
+                    return 1
+                if report.has_inconsistencies:
+                    _print_recovery_refusal("resume", report)
+                    return 2
+                if campaign.status in {CampaignStatus.completed, CampaignStatus.aborted}:
+                    print(
+                        f"bluei: cannot resume {campaign.status} campaign.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                _resume_campaign(campaign_store, campaign)
             print(f"Resumed: {campaign_id}")
         else:
             if campaign.status == CampaignStatus.completed:

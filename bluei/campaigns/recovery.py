@@ -9,6 +9,7 @@ Detects inconsistencies left by crashes across multi-artifact writes
 - Missing or invalid ``patch`` references on ``finding.fixed`` events for
   phases with saved ``findings_fixed > 0`` (empty/non-string, missing,
   non-regular, or resolving outside ``patches/``).
+- A symlinked ``events.jsonl`` (live or dangling; never read or written through).
 - Torn or invalid lines in ``events.jsonl`` (split on ``\\n`` only; counted
   and warned, never silently dropped or rewritten).
 - Phases recorded fixed or completed in ``campaign.json`` whose
@@ -80,6 +81,7 @@ class RecoveryReport:
     """Findings from reconciling one persisted campaign directory."""
 
     campaign_id: str
+    events_log_symlink: bool = False
     orphan_patches: tuple[str, ...] = ()
     missing_patches: tuple[str, ...] = ()
     torn_event_lines: int = 0
@@ -90,7 +92,8 @@ class RecoveryReport:
     @property
     def has_inconsistencies(self) -> bool:
         return bool(
-            self.orphan_patches
+            self.events_log_symlink
+            or self.orphan_patches
             or self.missing_patches
             or self.torn_event_lines
             or self.missing_phase_events
@@ -103,6 +106,7 @@ class RecoveryReport:
 
     def event_payload(self) -> Dict[str, Any]:
         return {
+            "events_log_symlink": self.events_log_symlink,
             "orphan_patches": list(self.orphan_patches),
             "missing_patches": list(self.missing_patches),
             "torn_event_lines": self.torn_event_lines,
@@ -119,6 +123,8 @@ class RecoveryReport:
         if self.is_clean:
             return "clean"
         parts: list[str] = []
+        if self.events_log_symlink:
+            parts.append("events log is a symlink")
         if self.orphan_patches:
             parts.append(f"{len(self.orphan_patches)} orphan patch(es)")
         if self.missing_patches:
@@ -137,6 +143,8 @@ class RecoveryReport:
         if self.is_clean:
             return ["Recovery: clean"]
         lines = [f"Recovery: inconsistencies found ({self.summary()})"]
+        if self.events_log_symlink:
+            lines.append("  - events log is a symlink")
         for patch in self.orphan_patches:
             lines.append(f"  - orphan patch: {patch}")
         for patch in self.missing_patches:
@@ -181,19 +189,24 @@ class CampaignRecoveryError(RuntimeError):
 
 def _read_events(
     events_file: Path,
-) -> tuple[list[Dict[str, Any]], int, tuple[int, ...]]:
+) -> tuple[list[Dict[str, Any]], int, tuple[int, ...], bool]:
     """Read campaign events JSONL, counting and warning on unreadable lines.
 
     Mirrors ``bluei.engine.governance._read_trail``: blank lines are ignored,
     unreadable or non-dict lines are counted instead of silently dropped, and
     the file is never rewritten. Reads raw bytes and splits on ``b"\\n"`` only
     so torn multibyte UTF-8 sequences are counted rather than raising and
-    embedded control characters do not fabricate line breaks. Uses
-    ``os.path.lexists`` so a dangling symlink propagates an ``OSError`` instead
-    of looking absent.
+    embedded control characters do not fabricate line breaks. Fails closed on
+    a symlinked ``events.jsonl`` (live or dangling) without reading through it.
     """
+    if os.path.islink(events_file):
+        _logger.warning(
+            "campaign event log %s is a symlink; refusing to read through it",
+            events_file,
+        )
+        return [], 0, (), True
     if not os.path.lexists(events_file):
-        return [], 0, ()
+        return [], 0, (), False
     raw = events_file.read_bytes()
     records: list[Dict[str, Any]] = []
     invalid_line_numbers: list[int] = []
@@ -218,7 +231,7 @@ def _read_events(
             len(invalid_line_numbers),
             ", ".join(str(n) for n in invalid_line_numbers),
         )
-    return records, len(invalid_line_numbers), tuple(invalid_line_numbers)
+    return records, len(invalid_line_numbers), tuple(invalid_line_numbers), False
 
 
 def _find_orphan_patches(
@@ -361,6 +374,15 @@ def _append_recovery_event(
     events: list[Dict[str, Any]],
     payload: Dict[str, Any],
 ) -> None:
+    if os.path.islink(events_file):
+        _logger.warning(
+            "Could not append %s event for campaign %s: %s is a symlink",
+            RECOVERY_EVENT,
+            campaign_id,
+            events_file,
+        )
+        return
+
     latest_recovery = None
     for record in reversed(events):
         if record.get("event") == RECOVERY_EVENT:
@@ -370,11 +392,14 @@ def _append_recovery_event(
         return
 
     try:
+        no_follow = getattr(os, "O_NOFOLLOW", 0)
         needs_newline = False
-        if events_file.exists() and events_file.stat().st_size > 0:
-            with events_file.open("rb") as handle:
-                handle.seek(-1, os.SEEK_END)
-                needs_newline = handle.read(1) != b"\n"
+        if os.path.lexists(events_file):
+            rfd = os.open(str(events_file), os.O_RDONLY | no_follow)
+            with os.fdopen(rfd, "rb") as handle:
+                if os.fstat(handle.fileno()).st_size > 0:
+                    handle.seek(-1, os.SEEK_END)
+                    needs_newline = handle.read(1) != b"\n"
         if not needs_newline:
             store.append_event(campaign_id, RECOVERY_EVENT, payload)
             return
@@ -386,7 +411,12 @@ def _append_recovery_event(
             "payload": payload,
         }
         events_file.parent.mkdir(parents=True, exist_ok=True)
-        with events_file.open("a", encoding="utf-8") as handle:
+        wfd = os.open(
+            str(events_file),
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | no_follow,
+            0o644,
+        )
+        with os.fdopen(wfd, "a", encoding="utf-8") as handle:
             handle.write("\n" + json.dumps(record, sort_keys=True) + "\n")
     except OSError:
         _logger.warning(
@@ -412,7 +442,9 @@ def reconcile_campaign(
     campaign = store.load(campaign_id)
     campaign_dir = store.campaigns_dir / campaign_id
     events_file = campaign_dir / "events.jsonl"
-    events, torn_count, torn_line_numbers = _read_events(events_file)
+    events, torn_count, torn_line_numbers, events_log_symlink = _read_events(
+        events_file
+    )
     saved_fixed_phase_ids = {
         phase.phase_id for phase in campaign.phases if phase.findings_fixed > 0
     }
@@ -424,6 +456,7 @@ def reconcile_campaign(
     )
     report = RecoveryReport(
         campaign_id=campaign_id,
+        events_log_symlink=events_log_symlink,
         orphan_patches=orphan_patches,
         missing_patches=missing_patches,
         torn_event_lines=torn_count,
