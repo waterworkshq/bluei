@@ -536,6 +536,23 @@ def test_collect_changed_files_handles_rename_and_spaces(tmp_path):
     assert set(files) == {"renamed.py", "sp ace.py"}
 
 
+def test_review_push_boundary_refuses_fifo_symlink_without_blocking(tmp_path):
+    import os
+
+    fifo = tmp_path / "pipe.fifo"
+    os.mkfifo(fifo)
+    worktree = _make_git_worktree(tmp_path)
+    engine = _review_engine(_review_repo(tmp_path))
+    (worktree / "link.fifo").symlink_to(fifo)
+    result = engine._apply_commit_push_boundary(
+        worktree,
+        {"pr_number": 1, "branch": "qa/fix-1"},
+        ["link.fifo"],
+        allow_review_push=True,
+    )
+    assert result["status"] == "blocked_by_scope"
+
+
 def test_review_backend_head_change_rejected(tmp_path):
     worktree = _make_git_worktree(tmp_path)
     engine = _review_engine(_review_repo(tmp_path))
@@ -893,6 +910,27 @@ def test_untracked_module_still_pauses_with_pytest_cache_guard(
         (tmp_path / "campaigns" / "camp-test-00000001-abcdef12" / "patches").glob("*.patch")
     )
 
+
+def test_validator_cache_dir_outside_each_worktree(tmp_path, monkeypatch):
+    from bluei.engine import validation
+
+    fake_tmp = tmp_path / "fake-tmp"
+    fake_tmp.mkdir()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(validation, "_VALIDATOR_CACHE_DIR", None)
+    monkeypatch.setattr(validation.tempfile, "gettempdir", lambda: str(fake_tmp))
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    first = tmp_path / "wt1"
+    first.mkdir()
+    d1 = validation._validator_cache_dir(first)
+    assert d1.is_dir() and not d1.resolve().is_relative_to(first.resolve())
+
+    containing = d1.parent
+    d2 = validation._validator_cache_dir(containing)
+    assert d2.resolve() != d1.resolve()
+    assert not d2.resolve().is_relative_to(containing.resolve())
 
 def test_per_finding_scope_caps_measure_incremental_diff(
     tmp_path, make_finding, monkeypatch

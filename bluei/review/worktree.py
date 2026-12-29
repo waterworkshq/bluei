@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -319,29 +321,46 @@ class WorktreeMixin:
 
         # A03: declared scope caps (same config.limits source and defaults
         # as the solo lane) — an over-broad remediation is never committed.
+        limits = getattr(self.repo.config, "limits", None) or {}
+        max_files_changed = int(limits.get("max_files_changed", 5))
+        max_loc_diff = int(limits.get("max_loc_diff", 200))
         try:
             files_changed, loc_diff = diff_stats(worktree_path)
             # git add commits untracked files too — count them against the cap.
+            # Bounded 64KB chunks, never following symlinks or opening non-regular files.
             untracked = subprocess.run(
                 ["git", "ls-files", "--others", "--exclude-standard", "-z"],
                 cwd=str(worktree_path), capture_output=True, text=True,
                 encoding="utf-8", errors="surrogateescape", timeout=60, check=True,
             ).stdout
             for raw_path in untracked.split("\0") if isinstance(untracked, str) else []:
-                if not raw_path:
+                if not raw_path or files_changed > max_files_changed or loc_diff > max_loc_diff:
                     continue
-                data = (worktree_path / raw_path).read_bytes()
-                if b"\0" in data:
-                    raise ValueError("binary untracked candidate cannot satisfy line-diff bound")
+                candidate = worktree_path / raw_path
+                if not stat.S_ISREG(os.lstat(candidate).st_mode):
+                    raise ValueError("non-regular untracked candidate cannot satisfy line-diff bound")
+                fd = os.open(
+                    candidate,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                )
                 files_changed += 1
-                loc_diff += len(data.splitlines())
+                breaks = 0
+                last = b"\n"
+                with os.fdopen(fd, "rb") as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        raise ValueError("non-regular untracked candidate cannot satisfy line-diff bound")
+                    while chunk := stream.read(65536):
+                        if b"\0" in chunk:
+                            raise ValueError("binary untracked candidate cannot satisfy line-diff bound")
+                        breaks += chunk.count(b"\n")
+                        last = chunk[-1:]
+                        if loc_diff + breaks > max_loc_diff:
+                            break
+                loc_diff += breaks + (1 if last != b"\n" else 0)
         except (OSError, ValueError, subprocess.SubprocessError):
             result["status"] = "blocked_by_scope"
             result["scope_reason"] = "diff-unavailable"
             return result
-        limits = getattr(self.repo.config, "limits", None) or {}
-        max_files_changed = int(limits.get("max_files_changed", 5))
-        max_loc_diff = int(limits.get("max_loc_diff", 200))
         if files_changed > max_files_changed or loc_diff > max_loc_diff:
             result["status"] = "blocked_by_scope"
             result["scope_reason"] = (

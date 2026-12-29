@@ -165,18 +165,21 @@ _VALIDATOR_CACHE_DIR: Optional[Path] = None
 
 
 def _validator_cache_dir(worktree: Path) -> Path:
-    """One private (0700) temp cache dir per process, outside ``worktree``, removed on exit."""
+    """Private (0700) temp cache dir outside ``worktree``, removed on exit."""
     global _VALIDATOR_CACHE_DIR
-    if _VALIDATOR_CACHE_DIR is not None:
+    wt = Path(worktree).resolve()
+    if _VALIDATOR_CACHE_DIR is not None and not _VALIDATOR_CACHE_DIR.resolve().is_relative_to(wt):
         return _VALIDATOR_CACHE_DIR
     parent = None
-    if Path(tempfile.gettempdir()).resolve().is_relative_to(Path(worktree).resolve()):
+    if Path(tempfile.gettempdir()).resolve().is_relative_to(wt):
         root = Path.home() / ".cache"
-        root.mkdir(parents=True, exist_ok=True)
-        parent = str(root)
+        if not root.resolve().is_relative_to(wt):
+            root.mkdir(parents=True, exist_ok=True)
+            parent = str(root)
     path = Path(tempfile.mkdtemp(prefix="bluei-validator-cache-", dir=parent))
     atexit.register(shutil.rmtree, path, ignore_errors=True)
-    _VALIDATOR_CACHE_DIR = path
+    if _VALIDATOR_CACHE_DIR is None:
+        _VALIDATOR_CACHE_DIR = path
     return path
 
 
