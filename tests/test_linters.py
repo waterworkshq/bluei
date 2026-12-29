@@ -185,6 +185,41 @@ class TestDiscoverPythonLinterFindings:
         assert len({f.finding_id for f in found}) == 3
 
     @patch("bluei.engine.linters.subprocess.run")
+    def test_malformed_column_values_skipped_without_coercion(self, mr, tmp_path):
+        (tmp_path / PY).write_text("import random\nrandom.random()\n")
+        p = str(tmp_path / PY)
+        msg = "non-crypto random"
+        items = [
+            {"code": "S311", "message": msg, "location": {"row": 2, "column": "18"}, "filename": p},
+            {"code": "S311", "message": msg, "location": {"row": 3, "column": 18.9}, "filename": p},
+            {"code": "S311", "message": msg, "location": {"row": 4, "column": float("inf")}, "filename": p},
+            {"code": "S311", "message": msg, "location": {"row": 5, "column": True}, "filename": p},
+            {"code": "S311", "message": msg, "location": {"row": 6, "column": -1}, "filename": p},
+            {"code": "S311", "message": msg, "location": {"row": 7, "column": 18}, "filename": p},
+        ]
+        mr.side_effect = _ruff_se(items)
+        found = discover_python_linter_findings(tmp_path, _log(tmp_path))
+        assert [(f.line, f.column) for f in found] == [(7, 18)]
+
+    @patch("bluei.engine.linters.subprocess.run")
+    def test_json_infinity_column_skipped_and_scan_continues(self, mr, tmp_path):
+        (tmp_path / PY).write_text("import random\nrandom.random()\n")
+        p_json = json.dumps(str(tmp_path / PY))
+        raw_stdout = (
+            f'[{{"code": "S311", "message": "m", "location": {{"row": 2, "column": Infinity}}, "filename": {p_json}}},'
+            f' {{"code": "S311", "message": "m", "location": {{"row": 3, "column": 9}}, "filename": {p_json}}}]'
+        )
+
+        def run(args, **kw):
+            if "which" in args:
+                return MagicMock(returncode=0, stdout="/usr/bin/ruff")
+            return MagicMock(returncode=1, stdout=raw_stdout)
+
+        mr.side_effect = run
+        found = discover_python_linter_findings(tmp_path, _log(tmp_path))
+        assert [(f.line, f.column) for f in found] == [(3, 9)]
+
+    @patch("bluei.engine.linters.subprocess.run")
     def test_out_of_tree_path(self, mr, tmp_path):
         (tmp_path / PY).write_text("x=1")
         mr.side_effect = _ruff_se([_ruff("B007", 3, "/other/path.py")])

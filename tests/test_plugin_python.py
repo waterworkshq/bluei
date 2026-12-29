@@ -503,6 +503,26 @@ class TestParseOutputQuickWinAutofix:
         assert [(f.line, f.column) for f in findings] == [(2, 1), (2, 18), (3, None)]
         assert len({f.finding_id for f in findings}) == 3
 
+    def test_parse_output_rejects_non_int_columns_without_coercion(self, plugin, tmp_path):
+        output = json.dumps([
+            {"code": "S311", "location": {"row": 2, "column": "18"}, "path": "a.py", "message": "m"},
+            {"code": "S311", "location": {"row": 3, "column": 18.9}, "path": "a.py", "message": "m"},
+            {"code": "S311", "location": {"row": 4, "column": float("inf")}, "path": "a.py", "message": "m"},
+            {"code": "S311", "location": {"row": 5, "column": True}, "path": "a.py", "message": "m"},
+            {"code": "S311", "location": {"row": 6, "column": -1}, "path": "a.py", "message": "m"},
+            {"code": "S311", "location": {"row": 7, "column": 18}, "path": "a.py", "message": "m"},
+        ])
+        findings = plugin.parse_output(output, tmp_path)
+        assert [(f.line, f.column) for f in findings] == [(7, 18)]
+
+    def test_parse_output_json_infinity_column_skipped_and_scan_continues(self, plugin, tmp_path):
+        output = (
+            '[{"code": "S311", "location": {"row": 2, "column": Infinity}, "path": "a.py", "message": "m"},'
+            ' {"code": "S311", "location": {"row": 3, "column": 9}, "path": "a.py", "message": "m"}]'
+        )
+        findings = plugin.parse_output(output, tmp_path)
+        assert [(f.line, f.column) for f in findings] == [(3, 9)]
+
 
 class TestTextScanFieldValues:
     """Verify Finding field values from _text_scan."""

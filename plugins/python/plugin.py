@@ -17,6 +17,7 @@ from bluei.engine.constants import DETECTOR_CATALOG
 from bluei.engine.models import (
     Finding,
     canonical_ruff_rule,
+    normalize_column,
     stable_finding_id as _engine_stable_finding_id,
 )
 from bluei.app.plugins import ToolWrapperPlugin
@@ -133,19 +134,21 @@ class Plugin(ToolWrapperPlugin):
                 continue
             try:
                 line = int(loc.get("row", 0))
-                raw_column = loc.get("column")
-                column: Optional[int] = None
-                if raw_column is not None:
-                    if isinstance(raw_column, bool):
-                        continue
-                    parsed_column = int(raw_column)
-                    if parsed_column < 0:
-                        continue
-                    column = parsed_column if parsed_column > 0 else None
             except (TypeError, ValueError):
-                # Malformed row/column: skip per-item exactly like the native
+                # Malformed row: skip per-item exactly like the native
                 # producer's except clause; default row is 0, not 1.
                 continue
+            raw_column = loc.get("column")
+            if raw_column is not None and (
+                not isinstance(raw_column, int)
+                or isinstance(raw_column, bool)
+                or raw_column < 0
+            ):
+                # Strict column gate matching bluei.engine.state._is_valid_column:
+                # reject strings, floats (including inf/nan), bools, and negatives
+                # instead of coercing/truncating or raising OverflowError.
+                continue
+            column = normalize_column(raw_column)
             raw_path = item.get("filename") or item.get("path")
             if not isinstance(raw_path, str) or not raw_path:
                 continue

@@ -15,8 +15,13 @@ from typing import Any, Dict, List, Optional, Tuple
 _logger = logging.getLogger(__name__)
 
 from bluei.engine.constants import DETECTOR_CATALOG
-from bluei.engine.models import Finding, canonical_ruff_rule, stable_finding_id
-from bluei.engine.state import _append_text
+from bluei.engine.models import (
+    Finding,
+    canonical_ruff_rule,
+    normalize_column,
+    stable_finding_id,
+)
+from bluei.engine.state import _append_text, _is_valid_column
 from bluei.engine.utils import run_capture
 
 
@@ -474,14 +479,9 @@ def discover_python_linter_findings(
             location = result.get('location', {})
             line_num = int(location.get('row', 0))
             raw_column = location.get('column')
-            column_num: Optional[int] = None
-            if raw_column is not None:
-                if isinstance(raw_column, bool):
-                    continue
-                parsed_column = int(raw_column)
-                if parsed_column < 0:
-                    continue
-                column_num = parsed_column if parsed_column > 0 else None
+            if not _is_valid_column(raw_column):
+                continue
+            column_num = normalize_column(raw_column)
 
             file_rel = str(result.get('filename', ''))
             try:
