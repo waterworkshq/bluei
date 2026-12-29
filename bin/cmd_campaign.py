@@ -102,6 +102,7 @@ def _cmd_campaign(rest: list[str]) -> int:
         return 1
 
     from bluei.campaigns.planner import CampaignPlanner
+    from bluei.campaigns.recovery import reconcile_campaign
     from bluei.campaigns.state import CampaignStateManager
     from bluei.app.config import ConfigManager
     from bluei.app.state import StateManager
@@ -133,7 +134,12 @@ def _cmd_campaign(rest: list[str]) -> int:
         except FileNotFoundError:
             print(f"bluei: campaign '{campaign_id}' not found.", file=sys.stderr)
             return 1
-        _print_campaign_status(campaign, campaign_store.last_event(campaign_id))
+        report = reconcile_campaign(campaign_store, campaign_id)
+        _print_campaign_status(
+            campaign,
+            campaign_store.last_event(campaign_id),
+            recovery_report=report,
+        )
         return 0
 
     if subcmd == "events":
@@ -171,6 +177,14 @@ def _cmd_campaign(rest: list[str]) -> int:
         if not allow_mutate and not _has_flag(sub_rest, "--dry-run"):
             print("bluei: campaign run currently requires --dry-run.", file=sys.stderr)
             return 1
+        try:
+            report = reconcile_campaign(campaign_store, campaign_id)
+        except FileNotFoundError:
+            print(f"bluei: campaign '{campaign_id}' not found.", file=sys.stderr)
+            return 1
+        if report.has_inconsistencies:
+            _print_recovery_refusal("run", report)
+            return 2
         from bluei.campaigns.executor import CampaignExecutor, autofix_fix_runner
 
         _psp = None
@@ -273,6 +287,10 @@ def _cmd_campaign(rest: list[str]) -> int:
             )
             print(f"Paused: {campaign_id}")
         elif subcmd == "resume":
+            report = reconcile_campaign(campaign_store, campaign_id)
+            if report.has_inconsistencies:
+                _print_recovery_refusal("resume", report)
+                return 2
             if campaign.status in {CampaignStatus.completed, CampaignStatus.aborted}:
                 print(
                     f"bluei: cannot resume {campaign.status} campaign.", file=sys.stderr
@@ -429,7 +447,21 @@ def _print_campaign_plan(campaign) -> None:
         )
 
 
-def _print_campaign_status(campaign, last_event: dict | None = None) -> None:
+def _print_recovery_refusal(action: str, report) -> None:
+    print(
+        f"bluei: refusing to {action} campaign '{report.campaign_id}': "
+        f"{report.summary()}",
+        file=sys.stderr,
+    )
+    for line in report.format_lines():
+        print(line, file=sys.stderr)
+
+
+def _print_campaign_status(
+    campaign,
+    last_event: dict | None = None,
+    recovery_report=None,
+) -> None:
     print(f"Campaign: {campaign.campaign_id}")
     print(f"Title: {campaign.title}")
     print(f"Repo: {campaign.repo}")
@@ -452,6 +484,9 @@ def _print_campaign_status(campaign, last_event: dict | None = None) -> None:
         print(f"Last event: {last_event.get('event')}")
     if campaign.abort_reason:
         print(f"Abort reason: {campaign.abort_reason}")
+    if recovery_report is not None:
+        for line in recovery_report.format_lines():
+            print(line)
     if campaign.phases:
         print()
     for phase in campaign.phases:
