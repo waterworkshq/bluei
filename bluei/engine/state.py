@@ -18,6 +18,7 @@ from bluei.engine.models import (
     Finding,
     age_seconds,
     canonical_ruff_rule,
+    normalize_column,
     now_iso,
     stable_finding_id,
 )
@@ -192,9 +193,130 @@ def _load_markdown_identities(
     return identities
 
 
+def _is_valid_column(value: Any) -> bool:
+    return value is None or (
+        isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    )
+
+
+def _collect_ruff_identity_groups(
+    path: Path, aliases: Optional[Dict[str, set[str]]] = None,
+) -> Tuple[
+    Dict[tuple, str],
+    Dict[tuple, str],
+    Dict[Tuple[str, str, Any, str, str], str],
+    Dict[Tuple[str, str, Any, str, str], set[int]],
+    Dict[Tuple[str, str, Any, str, str], str],
+]:
+    """Read valid Ruff records from JSONL and partition legacy vs columned history.
+
+    A columnless legacy record is linked to a columned record only when a
+    single positive column exists under the same ``(repo, path, line, rule,
+    snippet)`` legacy key. When two or more distinct columns share that key,
+    the legacy record is recorded in ``ambiguous_legacy`` and kept isolated
+    from every column group.
+    """
+    groups: Dict[Tuple[str, str, Any, str, str], Dict[str, Any]] = {}
+    if path.exists():
+        with path.open("r", encoding="utf-8") as f:
+            for raw in f:
+                try:
+                    obj = json.loads(raw)
+                    if not isinstance(obj, dict):
+                        continue
+                    rule = canonical_ruff_rule(str(obj.get("rule") or ""))
+                    if rule is None:
+                        continue
+                    fid = str(obj.get("finding_id") or "")
+                    if not fid:
+                        continue
+                    raw_col = obj.get("column")
+                    if not _is_valid_column(raw_col):
+                        continue
+                    col = normalize_column(raw_col)
+                    if fid != stable_finding_id(
+                        str(obj.get("repo") or ""),
+                        str(obj.get("path") or ""),
+                        obj.get("line"),
+                        str(obj.get("rule") or ""),
+                        str(obj.get("snippet") or ""),
+                        column=col,
+                    ):
+                        continue
+                    legacy_key = (
+                        str(obj.get("repo") or ""),
+                        str(obj.get("path") or ""),
+                        obj.get("line"),
+                        rule,
+                        str(obj.get("snippet") or ""),
+                    )
+                    entry = groups.setdefault(
+                        legacy_key,
+                        {"first_id": fid, "legacy_ids": [], "by_column": {}},
+                    )
+                    if col is None:
+                        entry["legacy_ids"].append(fid)
+                    else:
+                        entry["by_column"].setdefault(col, []).append(fid)
+                except Exception:
+                    continue
+
+    identities: Dict[tuple, str] = {}
+    column_identities: Dict[tuple, str] = {}
+    legacy_only_ids: Dict[Tuple[str, str, Any, str, str], str] = {}
+    history_columns: Dict[Tuple[str, str, Any, str, str], set[int]] = {}
+    ambiguous_legacy: Dict[Tuple[str, str, Any, str, str], str] = {}
+
+    def _register_alias_group(fids: List[str]) -> None:
+        if aliases is None or not fids:
+            return
+        first_id = fids[0]
+        group = aliases.setdefault(first_id, {first_id})
+        for fid in fids:
+            group.add(fid)
+            aliases[fid] = group
+
+    for legacy_key, entry in groups.items():
+        repo, rel_path, line, rule, snippet = legacy_key
+        legacy_ids: List[str] = entry["legacy_ids"]
+        by_column: Dict[int, List[str]] = entry["by_column"]
+        if by_column:
+            history_columns[legacy_key] = set(by_column)
+        if legacy_ids:
+            legacy_only_ids[legacy_key] = legacy_ids[0]
+        for col, col_fids in by_column.items():
+            column_key = (repo, rel_path, line, col, rule, snippet)
+            column_identities[column_key] = col_fids[0]
+
+        if not by_column:
+            identities[legacy_key] = legacy_ids[0]
+            _register_alias_group(legacy_ids)
+        elif len(by_column) == 1:
+            only_col, col_fids = next(iter(by_column.items()))
+            column_key = (repo, rel_path, line, only_col, rule, snippet)
+            if legacy_ids:
+                first_id = entry["first_id"]
+                identities[legacy_key] = first_id
+                identities[column_key] = first_id
+                _register_alias_group([first_id, *legacy_ids, *col_fids])
+            else:
+                identities[column_key] = col_fids[0]
+                _register_alias_group(col_fids)
+        else:
+            for col, col_fids in by_column.items():
+                column_key = (repo, rel_path, line, col, rule, snippet)
+                identities[column_key] = col_fids[0]
+                _register_alias_group(col_fids)
+            if legacy_ids:
+                ambiguous_legacy[legacy_key] = legacy_ids[0]
+                _register_alias_group(legacy_ids)
+
+    return identities, column_identities, legacy_only_ids, history_columns, ambiguous_legacy
+
+
 def _load_ruff_identities(
     path: Path, aliases: Optional[Dict[str, set[str]]] = None,
-) -> Dict[Tuple[str, str, Any, str, str], str]:
+) -> Dict[tuple, str]:
     """Map Ruff diagnostic identity -> earliest persisted finding_id.
 
     Same contract as ``_load_markdown_identities``, with the canonical
@@ -202,51 +324,29 @@ def _load_ruff_identities(
     finding_id recomputes from their own stored fields participate.
     Snippets compare verbatim (no strip): E501 embeds source line text,
     so a trailing-whitespace difference is ambiguous and must not merge.
+    Columnless legacy records only alias a columned identity when a single
+    positive column matches the legacy key.
     """
-    identities: Dict[Tuple[str, str, Any, str, str], str] = {}
-    if not path.exists():
-        return identities
-    with path.open("r", encoding="utf-8") as f:
-        for raw in f:
-            try:
-                obj = json.loads(raw)
-                if not isinstance(obj, dict):
-                    continue
-                rule = canonical_ruff_rule(str(obj.get("rule") or ""))
-                if rule is None:
-                    continue
-                fid = str(obj.get("finding_id") or "")
-                if not fid:
-                    continue
-                if fid != stable_finding_id(
-                    str(obj.get("repo") or ""),
-                    str(obj.get("path") or ""),
-                    obj.get("line"),
-                    str(obj.get("rule") or ""),
-                    str(obj.get("snippet") or ""),
-                ):
-                    continue
-                identity = (
-                    str(obj.get("repo") or ""),
-                    str(obj.get("path") or ""),
-                    obj.get("line"),
-                    rule,
-                    str(obj.get("snippet") or ""),
-                )
-                first_id = identities.setdefault(identity, fid)
-                if aliases is not None:
-                    group = aliases.setdefault(first_id, {first_id})
-                    group.add(fid)
-                    aliases[fid] = group
-            except Exception:
-                continue
+    identities, _, _, _, _ = _collect_ruff_identity_groups(path, aliases=aliases)
     return identities
+
+
+def _load_ruff_ambiguous_legacy(path: Path) -> Dict[Tuple[str, str, Any, str, str], str]:
+    """Map ambiguous legacy Ruff keys -> earliest columnless finding_id.
+
+    A legacy key is ambiguous when a valid columnless record coexists with
+    two or more distinct positive columns sharing ``(repo, path, line,
+    canonical_ruff_rule, snippet)``.
+    """
+    _, _, _, _, ambiguous_legacy = _collect_ruff_identity_groups(path)
+    return ambiguous_legacy
 
 
 def append_findings(path: Path, findings: List[Finding]) -> int:
     seen = load_findings_seen(path)
     md_identities: Optional[Dict[Tuple[str, str, Any, str, str], str]] = None
-    ruff_identities: Optional[Dict[Tuple[str, str, Any, str, str], str]] = None
+    ruff_state: Optional[tuple] = None
+    batch_ruff_positions: Optional[Dict[Tuple[str, str, Any, str, str], set[Optional[int]]]] = None
     written = 0
     for finding in findings:
         rule = canonical_markdown_rule(str(finding.rule))
@@ -270,29 +370,114 @@ def append_findings(path: Path, findings: List[Finding]) -> int:
             ):
                 finding.finding_id = legacy_id
                 continue
-        ruff_identity = None
+        ruff_write_key = None
+        ruff_legacy_key = None
+        ruff_col = None
         ruff_rule = canonical_ruff_rule(str(finding.rule))
         if ruff_rule is not None:
-            if ruff_identities is None:
-                ruff_identities = _load_ruff_identities(path)
-            identity = (
-                str(finding.repo),
-                str(finding.path),
-                finding.line,
-                ruff_rule,
-                str(finding.snippet),
-            )
-            legacy_id = ruff_identities.get(identity)
-            own_id = stable_finding_id(
-                finding.repo, finding.path, finding.line, finding.rule, finding.snippet
-            )
-            # Same adoption contract as Markdown; snippet is verbatim so
-            # trailing-whitespace (E501) differences stay unmerged.
-            if legacy_id and finding.finding_id == own_id:
-                finding.finding_id = legacy_id
-                continue
-            if finding.finding_id == own_id:
-                ruff_identity = identity
+            if ruff_state is None:
+                ruff_state = _collect_ruff_identity_groups(path)
+                batch_ruff_positions = {}
+                for candidate in findings:
+                    cand_rule = canonical_ruff_rule(str(candidate.rule))
+                    if cand_rule is None or not _is_valid_column(candidate.column):
+                        continue
+                    cand_col = normalize_column(candidate.column)
+                    cand_own_id = stable_finding_id(
+                        candidate.repo,
+                        candidate.path,
+                        candidate.line,
+                        candidate.rule,
+                        candidate.snippet,
+                        column=cand_col,
+                    )
+                    if candidate.finding_id != cand_own_id:
+                        continue
+                    cand_legacy_key = (
+                        str(candidate.repo),
+                        str(candidate.path),
+                        candidate.line,
+                        cand_rule,
+                        str(candidate.snippet),
+                    )
+                    batch_ruff_positions.setdefault(cand_legacy_key, set()).add(cand_col)
+            (
+                ruff_identities,
+                ruff_column_identities,
+                ruff_legacy_only_ids,
+                ruff_history_columns,
+                _,
+            ) = ruff_state
+            if _is_valid_column(finding.column):
+                col = normalize_column(finding.column)
+                legacy_key = (
+                    str(finding.repo),
+                    str(finding.path),
+                    finding.line,
+                    ruff_rule,
+                    str(finding.snippet),
+                )
+                own_id = stable_finding_id(
+                    finding.repo,
+                    finding.path,
+                    finding.line,
+                    finding.rule,
+                    finding.snippet,
+                    column=col,
+                )
+                # Same adoption contract as Markdown; snippet is verbatim so
+                # trailing-whitespace (E501) differences stay unmerged.
+                if finding.finding_id == own_id:
+                    batch_pos = (batch_ruff_positions or {}).get(legacy_key, set())
+                    all_positive_cols = ruff_history_columns.get(legacy_key, set()) | {
+                        c for c in batch_pos if c is not None
+                    }
+                    if col is not None:
+                        column_key = (
+                            str(finding.repo),
+                            str(finding.path),
+                            finding.line,
+                            col,
+                            ruff_rule,
+                            str(finding.snippet),
+                        )
+                        ambiguous = len(all_positive_cols) > 1 or None in batch_pos
+                        if ambiguous:
+                            matched_id = ruff_column_identities.get(column_key)
+                            if matched_id:
+                                finding.finding_id = matched_id
+                                continue
+                            ambiguous_id = ruff_legacy_only_ids.get(legacy_key)
+                            if ambiguous_id:
+                                _logger.warning(
+                                    "Ruff legacy alias ambiguous for %s; keeping %s distinct",
+                                    ambiguous_id,
+                                    finding.finding_id,
+                                )
+                        else:
+                            matched_id = (
+                                ruff_identities.get(column_key)
+                                or ruff_legacy_only_ids.get(legacy_key)
+                                or ruff_column_identities.get(column_key)
+                            )
+                            if matched_id:
+                                finding.finding_id = matched_id
+                                continue
+                        ruff_write_key = column_key
+                        ruff_legacy_key = legacy_key
+                        ruff_col = col
+                    else:
+                        if len(all_positive_cols) > 1:
+                            matched_id = ruff_legacy_only_ids.get(legacy_key)
+                        else:
+                            matched_id = ruff_identities.get(
+                                legacy_key
+                            ) or ruff_legacy_only_ids.get(legacy_key)
+                        if matched_id:
+                            finding.finding_id = matched_id
+                            continue
+                        ruff_write_key = legacy_key
+                        ruff_legacy_key = legacy_key
         if finding.finding_id in seen:
             continue
         if finding.discovered_at is None:
@@ -300,8 +485,22 @@ def append_findings(path: Path, findings: List[Finding]) -> int:
         payload = finding.to_dict()
         append_jsonl(path, payload)
         seen.add(finding.finding_id)
-        if ruff_identity is not None:
-            ruff_identities[ruff_identity] = finding.finding_id
+        if ruff_write_key is not None and ruff_state is not None:
+            (
+                ruff_identities,
+                ruff_column_identities,
+                ruff_legacy_only_ids,
+                ruff_history_columns,
+                _,
+            ) = ruff_state
+            if ruff_col is not None and ruff_legacy_key is not None:
+                ruff_column_identities.setdefault(ruff_write_key, finding.finding_id)
+                ruff_history_columns.setdefault(ruff_legacy_key, set()).add(ruff_col)
+                batch_pos = (batch_ruff_positions or {}).get(ruff_legacy_key, set())
+                if len(ruff_history_columns[ruff_legacy_key]) == 1 and None not in batch_pos:
+                    ruff_identities.setdefault(ruff_write_key, finding.finding_id)
+            elif ruff_legacy_key is not None:
+                ruff_legacy_only_ids.setdefault(ruff_legacy_key, finding.finding_id)
         written += 1
     return written
 
