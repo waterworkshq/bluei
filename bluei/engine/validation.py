@@ -195,6 +195,12 @@ def _validator_cache_dir(worktree: Path) -> Path:
             continue
     else:
         path = Path(tempfile.mkdtemp(prefix="bluei-validator-cache-"))
+        if path.resolve().is_relative_to(wt):
+            shutil.rmtree(path, ignore_errors=True)
+            raise OSError(
+                f"validator cache directory resolved inside worktree {wt}; "
+                "refusing to redirect validator caches into it"
+            )
     _VALIDATOR_CACHE_DIRS[wt] = path
     return path
 
@@ -407,9 +413,16 @@ def run_named_checks(
         launch prerequisites met and the process executed, not check quality.
     """
     results: Dict[str, Dict[str, Any]] = {}
-    env = _cache_safe_env(repo_path)
+    try:
+        env = _cache_safe_env(repo_path)
+    except OSError:
+        # Fail closed: never run checks with caches redirected into the worktree.
+        env = None
     for name, cmd in checks.items():
-        reason = _invocation_unavailable_reason(cmd, repo_path, environment_repo)
+        if env is None:
+            reason = "validator-cache-unavailable"
+        else:
+            reason = _invocation_unavailable_reason(cmd, repo_path, environment_repo)
         rc: Optional[int] = None
         out = ""
         if reason is None:
