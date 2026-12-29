@@ -13,7 +13,7 @@ import hashlib
 import json
 import re
 from collections import defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -843,9 +843,20 @@ def _negative_corpus_rate(rule: EmergentRule) -> float | None:
     """Distinguish measured zero from absent or unsupported evidence."""
     examples = list(dict.fromkeys(s for s in rule.negative_examples if isinstance(s, str) and s.strip()))
     pattern = rule.detection_pattern
+    if pattern.detection_type == DetectionType.STRUCTURAL:
+        if not examples:
+            return None
+        if rule.language == "python":
+            for example in examples:
+                try:
+                    ast.parse(example)
+                except (SyntaxError, ValueError, RecursionError):
+                    # Unparseable negatives cannot be scored; return no
+                    # evidence rather than understating the risk.
+                    return None
+        return _measure_structural_fps(replace(rule, negative_examples=examples)) / len(examples)
     if not examples or not pattern.search_pattern.strip():
         return None
-    # ponytail: structural negatives need an evaluability verdict from the capped scanner.
     if pattern.detection_type == DetectionType.TEXT_PATTERN:
         matches = sum(any(pattern.search_pattern.strip() in line for line in s.splitlines()) for s in examples)
     elif pattern.detection_type == DetectionType.REGEX_PATTERN:
