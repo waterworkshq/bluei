@@ -1,3 +1,4 @@
+import errno
 import json
 import logging
 import subprocess
@@ -7,7 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from bluei.campaigns.executor import CampaignExecutor
+from bin import cmd_campaign
+from bluei.campaigns.executor import CampaignExecutor, campaign_lock
 from bluei.campaigns.planner import CampaignPlanner
 from bluei.campaigns.recovery import (
     RECOVERY_EVENT,
@@ -839,17 +841,13 @@ def test_reconcile_clean_after_failed_validation_rollback(
     assert report.is_clean
 
 
-@pytest.mark.parametrize("kind", ["directory", "dangling_symlink"])
 def test_cli_unreadable_events_file_exits_1_without_traceback(
-    tmp_path: Path, kind: str
+    tmp_path: Path,
 ) -> None:
     repos_dir, campaign_dir, campaign_id = _create_cli_campaign(tmp_path)
     events_file = campaign_dir / "events.jsonl"
     events_file.unlink()
-    if kind == "directory":
-        events_file.mkdir()
-    else:
-        events_file.symlink_to(campaign_dir / "does-not-exist.jsonl")
+    events_file.mkdir()
 
     for subargs in (
         ("status", campaign_id),
@@ -956,3 +954,236 @@ def test_cli_resume_and_run_proceed_when_reconciliation_clean(tmp_path: Path) ->
         for line in (campaign_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     assert not any(event["event"] == RECOVERY_EVENT for event in events)
+
+
+def test_cli_resume_refused_when_lock_held_writes_nothing(tmp_path: Path) -> None:
+    repos_dir, campaign_dir, campaign_id = _create_cli_campaign(tmp_path)
+    assert _run_cli(repos_dir, "pause", campaign_id, "--reason", "hold").returncode == 0
+    patches_dir = campaign_dir / "patches"
+    patches_dir.mkdir(parents=True)
+    (patches_dir / "campaign-fix-orphan.patch").write_text("diff\n", encoding="utf-8")
+    events_file = campaign_dir / "events.jsonl"
+    campaign_file = campaign_dir / "campaign.json"
+    events_before = events_file.read_bytes()
+    campaign_before = campaign_file.read_bytes()
+    store = CampaignStateManager(repos_dir / "demo" / "state" / "campaigns")
+    lock_path = campaign_dir / "campaign.lock"
+
+    with campaign_lock(store, campaign_id):
+        assert lock_path.exists()
+        resume_result = _run_cli(repos_dir, "resume", campaign_id)
+        assert resume_result.returncode == 2
+        assert (
+            "campaign is already running (lock held); resume refused"
+            in resume_result.stderr
+        )
+        assert events_file.read_bytes() == events_before
+        assert campaign_file.read_bytes() == campaign_before
+        assert lock_path.exists()
+
+    assert not lock_path.exists()
+
+
+def test_cli_resume_acquires_and_releases_lock(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    repos_dir, campaign_dir, campaign_id = _create_cli_campaign(tmp_path)
+    assert _run_cli(repos_dir, "pause", campaign_id, "--reason", "hold").returncode == 0
+    lock_path = campaign_dir / "campaign.lock"
+    observed: list[tuple[str, bool]] = []
+
+    import bluei.campaigns.recovery as recovery_mod
+
+    orig_reconcile = recovery_mod.reconcile_campaign
+    orig_resume = cmd_campaign._resume_campaign
+
+    def spy_reconcile(*args, **kwargs):
+        observed.append(("reconcile", lock_path.exists()))
+        return orig_reconcile(*args, **kwargs)
+
+    def spy_resume(*args, **kwargs):
+        observed.append(("resume", lock_path.exists()))
+        return orig_resume(*args, **kwargs)
+
+    monkeypatch.setattr(recovery_mod, "reconcile_campaign", spy_reconcile)
+    monkeypatch.setattr(cmd_campaign, "_resume_campaign", spy_resume)
+
+    rc = cmd_campaign._cmd_campaign(
+        ["resume", campaign_id, "--repo", "demo", "--state-root", str(repos_dir)]
+    )
+    out = capsys.readouterr()
+
+    assert rc == 0, out.err
+    assert f"Resumed: {campaign_id}" in out.out
+    assert observed == [("reconcile", True), ("resume", True)]
+    assert not lock_path.exists()
+
+    # Refusal path must also release the lock.
+    assert _run_cli(repos_dir, "pause", campaign_id, "--reason", "hold").returncode == 0
+    patches_dir = campaign_dir / "patches"
+    patches_dir.mkdir(parents=True)
+    (patches_dir / "campaign-fix-orphan.patch").write_text("diff\n", encoding="utf-8")
+    observed.clear()
+
+    refused_rc = cmd_campaign._cmd_campaign(
+        ["resume", campaign_id, "--repo", "demo", "--state-root", str(repos_dir)]
+    )
+    refused_out = capsys.readouterr()
+
+    assert refused_rc == 2, refused_out.err
+    assert observed == [("reconcile", True)]
+    assert not lock_path.exists()
+
+
+@pytest.mark.parametrize("target_kind", ["live_target", "dangling"])
+def test_cli_symlinked_events_log_fails_closed(
+    tmp_path: Path, caplog, target_kind: str
+) -> None:
+    repos_dir, campaign_dir, campaign_id = _create_cli_campaign(tmp_path)
+    assert _run_cli(repos_dir, "pause", campaign_id, "--reason", "hold").returncode == 0
+    events_file = campaign_dir / "events.jsonl"
+    events_file.unlink()
+    target = tmp_path / "external-target.jsonl"
+    sentinel = b'{"event": "secret.external", "payload": {}}\n'
+    if target_kind == "live_target":
+        target.write_bytes(sentinel)
+    events_file.symlink_to(target)
+    campaign_file = campaign_dir / "campaign.json"
+    campaign_before = campaign_file.read_bytes()
+
+    store = CampaignStateManager(repos_dir / "demo" / "state" / "campaigns")
+    with caplog.at_level(logging.WARNING, logger="bluei.campaigns.recovery"):
+        report = reconcile_campaign(store, campaign_id, record_event=True)
+
+    assert report.events_log_symlink is True
+    assert report.has_inconsistencies is True
+    assert report.event_payload()["events_log_symlink"] is True
+    assert "events log is a symlink" in report.summary()
+    assert "events log is a symlink" in "\n".join(report.format_lines())
+    assert "is a symlink" in caplog.text
+
+    status_result = _run_cli(repos_dir, "status", campaign_id)
+    assert status_result.returncode == 0, status_result.stderr
+    assert "events log is a symlink" in status_result.stdout
+    assert "secret.external" not in status_result.stdout
+
+    resume_result = _run_cli(repos_dir, "resume", campaign_id)
+    assert resume_result.returncode == 2
+    assert "events log is a symlink" in resume_result.stderr
+    assert not (campaign_dir / "campaign.lock").exists()
+
+    run_dry = _run_cli(repos_dir, "run", campaign_id, "--dry-run")
+    assert run_dry.returncode == 2
+    assert "events log is a symlink" in run_dry.stderr
+    assert not (campaign_dir / "campaign.lock").exists()
+
+    worktree, wt_target = _git_worktree(tmp_path)
+    run_mutate = _run_cli(
+        repos_dir,
+        "run",
+        campaign_id,
+        "--allow-mutate",
+        "--worktree",
+        str(worktree),
+    )
+    assert run_mutate.returncode == 2
+    assert "events log is a symlink" in run_mutate.stderr
+    assert wt_target.read_text(encoding="utf-8") == "value = 1  \n"
+    assert not (campaign_dir / "campaign.lock").exists()
+
+    assert events_file.is_symlink()
+    assert campaign_file.read_bytes() == campaign_before
+    if target_kind == "live_target":
+        assert target.read_bytes() == sentinel
+    else:
+        assert not target.exists()
+
+
+def test_cli_status_filters_trailing_recovery_identified_event(tmp_path: Path) -> None:
+    repos_dir, campaign_dir, campaign_id = _create_cli_campaign(tmp_path)
+    assert _run_cli(repos_dir, "pause", campaign_id, "--reason", "hold").returncode == 0
+    patches_dir = campaign_dir / "patches"
+    patches_dir.mkdir(parents=True)
+    (patches_dir / "campaign-fix-orphan.patch").write_text("diff\n", encoding="utf-8")
+
+    # Refused resume appends recovery.identified as the trailing record.
+    refused = _run_cli(repos_dir, "resume", campaign_id)
+    assert refused.returncode == 2
+    events_file = campaign_dir / "events.jsonl"
+    records = [
+        json.loads(line)
+        for line in events_file.read_text(encoding="utf-8").splitlines()
+    ]
+    assert records[-1]["event"] == RECOVERY_EVENT
+
+    # Append a second trailing recovery.identified record to verify multiple are skipped.
+    with events_file.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "ts": "2026-01-01T00:00:00Z",
+                    "event": RECOVERY_EVENT,
+                    "payload": {"extra": True},
+                },
+                sort_keys=True,
+            )
+            + "\n"
+        )
+    events_before = events_file.read_bytes()
+
+    status_result = _run_cli(repos_dir, "status", campaign_id)
+
+    assert status_result.returncode == 0, status_result.stderr
+    assert "Last event: campaign.paused" in status_result.stdout
+    assert f"Last event: {RECOVERY_EVENT}" not in status_result.stdout
+    assert "orphan patch: patches/campaign-fix-orphan.patch" in status_result.stdout
+    assert events_file.read_bytes() == events_before
+
+
+def test_cli_run_nonexistent_worktree_not_labelled_recovery(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    repos_dir, _, campaign_id = _create_cli_campaign(tmp_path)
+    missing_wt = tmp_path / "does-not-exist-worktree"
+
+    cli_result = _run_cli(
+        repos_dir,
+        "run",
+        campaign_id,
+        "--allow-mutate",
+        "--worktree",
+        str(missing_wt),
+    )
+    assert cli_result.returncode == 1
+    assert "campaign recovery failed" not in cli_result.stderr
+    assert "not found." not in cli_result.stderr
+
+    # Exercise the narrowed FileNotFoundError handler directly when campaign.json exists.
+    def raise_missing_worktree(self, *args, **kwargs):
+        raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(missing_wt))
+
+    monkeypatch.setattr(CampaignExecutor, "run", raise_missing_worktree)
+    rc = cmd_campaign._cmd_campaign(
+        [
+            "run",
+            campaign_id,
+            "--allow-mutate",
+            "--worktree",
+            str(missing_wt),
+            "--repo",
+            "demo",
+            "--state-root",
+            str(repos_dir),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert str(missing_wt) in err
+    assert "campaign recovery failed" not in err
+    assert "not found." not in err
+
+    # Missing campaign.json itself still reports campaign not found.
+    monkeypatch.undo()
+    missing_campaign = _run_cli(repos_dir, "run", "no-such-campaign", "--dry-run")
+    assert missing_campaign.returncode == 1
+    assert "bluei: campaign 'no-such-campaign' not found." in missing_campaign.stderr
