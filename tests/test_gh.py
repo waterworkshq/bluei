@@ -449,8 +449,12 @@ class TestFindingFromIssueRecord:
         assert result.path == "p"
 
     def test_round_trips_positive_column(self) -> None:
+        from bluei.engine.models import stable_finding_id
+
         issue = {
-            "finding_id": "fid",
+            "finding_id": stable_finding_id(
+                "qa-sandbox-repo", "a.py", 2, "ruff-s311", "", column=18
+            ),
             "path": "a.py",
             "rule": "ruff-s311",
             "line": 2,
@@ -459,6 +463,22 @@ class TestFindingFromIssueRecord:
         result = finding_from_issue_record(issue)
         assert result is not None
         assert result.column == 18
+
+    def test_legacy_identity_does_not_restore_column(self) -> None:
+        """A columnless legacy id stays columnless: the recompute guards in
+        state.py and discovery would otherwise reject the finding."""
+        from bluei.engine.models import stable_finding_id
+
+        issue = {
+            "finding_id": stable_finding_id("qa-sandbox-repo", "a.py", 2, "ruff-s311", ""),
+            "path": "a.py",
+            "rule": "ruff-s311",
+            "line": 2,
+            "column": 18,
+        }
+        result = finding_from_issue_record(issue)
+        assert result is not None
+        assert result.column is None
 
     @pytest.mark.parametrize("bad_column", [None, 0, "18", -1, True])
     def test_invalid_or_absent_column_yields_none(self, bad_column) -> None:

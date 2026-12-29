@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from bluei.engine.constants import DETECTOR_CATALOG
-from bluei.engine.models import Finding, normalize_column
+from bluei.engine.models import Finding, normalize_column, stable_finding_id
 
 # Call-time resolution of gh-internal helpers through the facade.  See
 # bluei.engine.gh._core for the same pattern and its rationale.
@@ -144,6 +144,12 @@ def finding_from_issue_record(issue: Dict[str, Any]) -> Optional[Finding]:
     )
     inferred_autofix = bool(rule_meta.get("autofix", False))
     column = normalize_column(issue.get("column"))
+    if column is not None and finding_id != stable_finding_id(
+        repo, path, line, rule, snippet, column=column
+    ):
+        # The record carries a legacy (columnless) identity; restoring the
+        # column would make the id fail every downstream recompute guard.
+        column = None
     return Finding(
         finding_id=finding_id,
         repo=repo,
