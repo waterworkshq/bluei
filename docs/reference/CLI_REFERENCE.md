@@ -26,7 +26,7 @@ four invocation patterns:
 | Pattern | Example commands | How they pass arguments |
 |---------|-----------------|------------------------|
 | Zero-arg | `init`, `install`, `update`, `dashboard`, `languages` | Handled inline or dispatched to engine |
-| Named-project | `scan`, `clean`, `duster`, `run`, `health`, `report`, `ci`, `install-hook`, `install-cron`, `fix-preview` | Positional `<name>` + flags forwarded to engine |
+| Named-project | `scan`, `clean`, `duster`, `run`, `health`, `report`, `ci`, `install-hook`, `install-cron`, `fix-preview`, `patches` | Positional `<name>` + flags forwarded to engine |
 | Named-argument | `onboard`, `preflight`, `heal`, `patterns`, `campaign`, `emergent`, `lesson`, `upgrade-config` | Uses `--repo`, `--mode`, etc. |
 | Path | `secrets` | Positional `<path>` argument |
 
@@ -34,7 +34,7 @@ four invocation patterns:
 
 ## Command Index
 
-All 30 commands sorted alphabetically:
+All 31 commands sorted alphabetically:
 
 | # | Command | Description |
 |---|---------|-------------|
@@ -58,16 +58,17 @@ All 30 commands sorted alphabetically:
 | 18 | `learn` | Inspect governance state, pending approvals, and create Golden Validation Bundles |
 | 19 | `lesson` | Inspect and manage per-repo lesson entries |
 | 20 | `onboard` | Headless onboarding for a new project |
-| 21 | `patterns` | Inspect and manage learned fix patterns |
-| 22 | `preflight` | Assess a project before registering |
-| 23 | `report` | Generate a vitality report (PDF by default) |
-| 24 | `run` | Run full orchestrated sweep (scan → clean → verify) |
-| 25 | `scan` | Run discovery/issue-cycle scan on a project |
-| 26 | `secrets` | Scan for hardcoded secrets |
-| 27 | `status` | Show agent or project status |
-| 28 | `update` | Self-update to the latest version |
-| 29 | `upgrade-config` | Upgrade repo configuration to latest schema |
-| 30 | `version` | Print version info (`--version` or `-v` flag) |
+| 21 | `patches` | List, apply or discard retained repair patches (dry-run by default) |
+| 22 | `patterns` | Inspect and manage learned fix patterns |
+| 23 | `preflight` | Assess a project before registering |
+| 24 | `report` | Generate a vitality report (PDF by default) |
+| 25 | `run` | Run full orchestrated sweep (scan → clean → verify) |
+| 26 | `scan` | Run discovery/issue-cycle scan on a project |
+| 27 | `secrets` | Scan for hardcoded secrets |
+| 28 | `status` | Show agent or project status |
+| 29 | `update` | Self-update to the latest version |
+| 30 | `upgrade-config` | Upgrade repo configuration to latest schema |
+| 31 | `version` | Print version info (`--version` or `-v` flag) |
 
 > **Alias:** `setup` is an alias for `install`.
 
@@ -848,7 +849,122 @@ bluei onboard --repo ~/my-project --mode watch-only --profile conservative
 
 ---
 
-### 20. `patterns`
+### 20. `patches`
+
+An ordinary local or dry-run repair that passes the acceptance gate keeps its
+verified diff as a **retained patch** (`local-fix-*.patch`, or `selected-fix-*`
+for an explicitly selected attempt, or one `batch-fix-*` shared by every
+member of a batch) under the repository's state directory instead of opening
+a PR; the registered checkout is untouched and the source issue stays open
+with the patch pointer. `patches` lists those patches and applies or discards
+one of them. Both verbs default to a dry run; nothing mutates without
+`--no-dry-run`. There is no `--force`.
+
+**Syntax:**
+
+```
+bluei patches <project> list [--json]
+bluei patches <project> apply <issue-id|finding-id|patch-name> [--no-dry-run]
+bluei patches <project> discard <issue-id|finding-id|patch-name> [--no-dry-run] [--reason <text>]
+```
+
+The `--repo <name>` alias works like the positional `<project>` form. Flags
+from other commands (`--live`, `--fix-engine`, `--phase`, `--auto-approve`,
+`--force`) are rejected.
+
+**Flags:**
+
+| Flag | Description |
+|------|-------------|
+| `list` | One line per pending issue: finding id, status, rule, path:line, patch name. `--json` prints the records (finding id, patch, prefix, base, retained time, applicability). |
+| `apply <selector>` | Verify and apply the one patch the selector names (an issue id, a finding id or a patch file name). A batch patch is applied for every issue it covers. |
+| `discard <selector>` | Drop the pending pointer on every issue the patch covers; the issues stay open with your reason. |
+| `--dry-run` / `--no-dry-run` | Dry run is the default. `--no-dry-run` performs the apply or discard. |
+| `--reason <text>` | `discard`: recorded under `discarded_fix_patches` on the issue and in the per-repository ledger. |
+
+**What `apply` verifies before touching anything** (each is a refusal, exit
+`2`, with the checkout untouched): the retention record exists (patches
+retained before it was introduced cannot be applied — discard them and run
+again), the patch is a regular file inside repository state whose bytes still
+match the digest recorded at retention, the configured checks are unchanged,
+the checkout is clean and at the recorded base commit, and `git apply --check
+--index` accepts the exact bytes against both tree and index. Solo and
+selected patches are resolved relative to the repository state directory;
+batch patches are retained next to the batch state file (the engine's default
+is a global directory) and are accepted only when their recorded absolute
+path lies under that default directory or under the workspace.
+
+**What `apply` does with `--no-dry-run`:** it holds the repository's patch
+lock and every run-phase lock for the whole operation (a cycle already running
+makes it refuse; a cycle that starts meanwhile is refused by its own lock),
+re-asserts that the checkout is still clean at the recorded base, captures a
+full checkpoint, proves the baseline with the configured checks under the
+validation policy recorded at retention (unchanged-baseline-failure tolerance
+and discovery scope), applies the exact retained bytes to tree and index —
+never a regenerated diff — refuses if anything is left outside the index, and
+runs the same acceptance gate as a repair: qualified checks, detector closure
+for every member finding, and an unchanged candidate. Any failure restores
+the checkout byte for byte and leaves the issues exactly as they were; a
+restore that itself fails keeps the backup, reports its path and records it.
+On success it commits exactly the applied files locally (`bluei: apply
+retained patch <name> (<rule>)`; never pushes), records the commit on the
+ledger, marks every member issue `resolved_verified` with the commit
+(`applied_fix_patch`), and — only when `github.live_actions` is on — comments
+the verification summary on the source issue and closes it. The patch file
+stays as the audit artifact. A failure after the commit (issue persistence or
+GitHub) is reported with exit `1`, keeps the commit and the local ledger
+entry, and never undoes the local state; the issue then stays pending and a
+repeated apply refuses because the checkout moved. The commit uses the
+checkout's own git identity; without one the apply is reported as failed with
+verified changes left uncommitted and the issue still pending. Ambient
+`GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE`-style variables are dropped for
+the whole operation so every git command sees the registered checkout, and
+repository hooks are skipped for this one commit so a pre-commit hook cannot
+rewrite the verified bytes.
+
+**What `discard` does:** clears the pointer, records the decision (patch,
+reason, time) under `discarded_fix_patches` on the issue, keeps the status
+`open` so the finding is eligible again on the next run, and never deletes
+the bytes or touches accepted evidence or the shared ledgers — nothing
+dangles and the decision is reversible by pointing an issue at the same file.
+A real discard holds the same locks while it rewrites the issues file.
+
+**Queue effect:** a verified apply moves its issues out of the actionable
+set, so a queue held at `open_issues_cap` admits new work on the next run; a
+discard frees nothing but makes the finding re-attemptable.
+
+**Ledger:** every decision (`apply-started`, `apply-failed`, `applied`,
+`github-annotation-failed`, `discard-started`, `discarded`) is appended to
+`retained_patch_events.jsonl` under the repository state directory — intent
+first, the completed decision only once it is persisted; a dry run writes
+nothing. A ledger failure before applying refuses before any mutation; after
+the commit it is reported (exit `1`) with the commit and issue state kept;
+after a persisted discard it is a warning (exit `0`).
+
+**Exit codes:**
+
+| Code | Meaning |
+|------|---------|
+| `0` | verified dry run; applied, verified and committed; discarded |
+| `1` | operational failure — apply, validation or rollback (including a restore that kept its backup), the local commit, checkpoint cleanup, or — after a verified local apply, with the commit kept and on the ledger — issue persistence or the GitHub comment/close, or a missing project name (named-project convention) |
+| `2` | usage error, unknown project, or refusal — drift (bytes, checks, base, dirty checkout), missing or legacy provenance, no configured checks, unqualified checks, or a cycle holding the repository lock |
+
+**Example:**
+
+```
+bluei patches my-app list
+bluei patches my-app apply 61ae39605d130441 --no-dry-run
+bluei patches my-app discard 61ae39605d130441 --no-dry-run --reason "wrong target file"
+```
+
+> Boundary: apply is the acceptance boundary applied to the registered
+> checkout, not a shortcut around it. It re-runs the configured checks and
+> the detector on the exact retained bytes and refuses anything it cannot
+> verify; the push, PR and merge gates are untouched.
+
+---
+
+### 21. `patterns`
 
 Inspect and manage learned fix patterns. bluei records successful fix patterns
 and can reuse them before spending another LLM call on similar findings.
@@ -887,7 +1003,7 @@ bluei patterns reactivate fp-a1b2c3d4e5f6 --repo my-app
 
 ---
 
-### 21. `preflight`
+### 22. `preflight`
 
 Assess whether a project is ready for bluei registration. Runs checks before
 onboarding to surface potential issues.
@@ -908,7 +1024,7 @@ bluei preflight --repo /path/to/new-project
 
 ---
 
-### 22. `report`
+### 23. `report`
 
 Generate a comprehensive vitality report for a project. PDF by default. Also
 supports text, JSON, HTML, and WhatsApp formats.
@@ -942,7 +1058,7 @@ bluei report my-app --format text --days 7     # Last 7 days
 
 ---
 
-### 23. `run`
+### 24. `run`
 
 Run a full orchestrated sweep (discover, fix, review, merge). Equivalent to
 running `scan → clean → verify` in sequence.
@@ -1020,7 +1136,7 @@ not execute the selected repair.
 
 ---
 
-### 24. `scan`
+### 25. `scan`
 
 Run a discovery/issue-cycle scan on a project. Discovers specks and creates
 GitHub issues for them. (Contrast with `clean` which also opens PRs.)
@@ -1052,7 +1168,7 @@ bluei scan my-app --fix-engine deterministic
 
 ---
 
-### 25. `secrets`
+### 26. `secrets`
 
 Scan a directory for hardcoded secrets (API keys, tokens, passwords, private
 keys, high-entropy strings). Delegates to `bin/bluei_secrets.py`.
@@ -1074,7 +1190,7 @@ bluei secrets ~/my-project
 
 ---
 
-### 26. `status`
+### 27. `status`
 
 Show agent-wide status or per-project status.
 
@@ -1101,7 +1217,7 @@ bluei status --repo my-app          # Per-project status
 
 ---
 
-### 27. `update`
+### 28. `update`
 
 Self-update bluei to the latest version. Delegates to the engine's update
 mechanism.
@@ -1116,7 +1232,7 @@ bluei update
 
 ---
 
-### 28. `upgrade-config`
+### 29. `upgrade-config`
 
 Upgrade a repository's configuration to the latest schema. Uses the
 `OnboardEngine.upgrade_config()` path. Operator-owned fields (repo `id`,
@@ -1140,7 +1256,7 @@ bluei upgrade-config --repo my-app
 
 ---
 
-### 29. `version`
+### 30. `version`
 
 Print version information for the bluei CLI and the engine backend.
 

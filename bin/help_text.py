@@ -42,6 +42,7 @@ HELP_TEXT = {
   {GREEN}health{RESET}     <name> {DIM}Show vitality (0–100){RESET}
   {GREEN}report{RESET}     <name> {DIM}Generate a vitality report (PDF by default){RESET}
   {GREEN}fix-preview{RESET} <name> {DIM}Local patch artifact for one Ruff rule (no run, no PR){RESET}
+  {GREEN}patches{RESET}      <name> {DIM}List, apply or discard retained repair patches (dry-run by default){RESET}
   {GREEN}dashboard{RESET}        {DIM}Generate a read-only observability dashboard{RESET}
   {GREEN}languages{RESET}        {DIM}List installed language packs and rules{RESET}
   {GREEN}repos{RESET}            {DIM}List registered projects (--all to include disabled){RESET}
@@ -225,6 +226,49 @@ Only rule supported: F401 (unused-import).{RESET}
      artifact write failure, or missing project name
   2  precondition rejected (dirty repo, bad rule, bad output dir,
      non-UTF-8 tracked filenames, ...)
+""",
+    "patches": f"""{BOLD}bluei patches{RESET} {CYAN}<project-name>{RESET} {GREEN}list{RESET} | {GREEN}apply{RESET} | {GREEN}discard{RESET}
+
+{DIM}An ordinary local or dry-run repair keeps its verified diff as a retained
+patch instead of opening a PR; the registered checkout stays untouched and
+the source issue stays open until you act. This command lists those patches
+and applies or discards one of them. Both verbs default to a dry run; nothing
+changes without --no-dry-run. There is no --force.{RESET}
+
+{BOLD}Usage:{RESET}
+  bluei patches {CYAN}<project>{RESET} {GREEN}list{RESET} [{YELLOW}--json{RESET}]
+  bluei patches {CYAN}<project>{RESET} {GREEN}apply{RESET} {CYAN}<issue-id|finding-id|patch-name>{RESET} [{YELLOW}--no-dry-run{RESET}]
+  bluei patches {CYAN}<project>{RESET} {GREEN}discard{RESET} {CYAN}<issue-id|finding-id|patch-name>{RESET} [{YELLOW}--no-dry-run{RESET}] [{YELLOW}--reason{RESET} {CYAN}<text>{RESET}
+
+{DIM}apply verifies before it touches anything: the patch bytes match the
+digest recorded at retention, the configured checks are unchanged, the
+checkout is clean at the recorded base and the bytes still apply. It then
+checkpoints the checkout, proves the baseline, applies the exact bytes, runs
+the same acceptance gate as a repair (qualified checks, detector closure for
+every member finding, unchanged candidate), commits exactly the applied files
+locally (never pushes), marks the issues resolved_verified and — when live
+GitHub actions are on — comments and closes the source issue. Any failure
+restores the checkout and leaves the issues as they were.
+
+discard drops the pending pointer and keeps the issue open (with your
+reason); the patch bytes and all accepted evidence are kept, so nothing
+dangles and the decision is reversible. A batch patch is applied or discarded
+for every issue it covers at once.
+
+Patches retained before provenance was recorded cannot be applied; discard
+them and run again.{RESET}
+
+{BOLD}Options:{RESET}
+  --json                  list: machine-readable records
+  --dry-run / --no-dry-run  Dry run is the default; --no-dry-run performs the change
+  --reason {CYAN}<text>{RESET}       discard: recorded with the decision
+
+{BOLD}Exit codes:{RESET}
+  0  verified dry run, applied and committed, or discarded
+  1  operational failure (apply, validation or rollback; local commit; GitHub
+     annotation after a verified local apply)
+  2  usage error, unknown project, or refusal (drift, changed bytes or checks,
+     dirty checkout, unqualified checks, pending run, legacy patch)
 """,
     "health": f"""{BOLD}bluei health{RESET} {CYAN}<project-name>{RESET} [{YELLOW}options{RESET}]
 

@@ -19,6 +19,7 @@ import pytest
 from bluei.engine.commands.context import RunContext
 from bluei.engine.commands.pr_cycle import _WorktreeSetup, run_pr_cycle_phase
 from bluei.engine.models import Finding
+from bluei.engine.retained_patches import checks_digest
 
 SELECTED_ID = "py-f821-0001"
 
@@ -68,6 +69,13 @@ def _git_worktree(tmp_path, name="wt"):
 def _fake_git_output(command, **kwargs):
     if command[1] == "diff":
         kwargs["stdout"].write(b"diff --git a/src/billing.py b/src/billing.py\n")
+    # Honor text=True like the real subprocess: callers strip/compare stdout as str,
+    # and a rev-parse of HEAD yields a commit id, not an empty string.
+    stdout = ""
+    if kwargs.get("text"):
+        if command[:2] == ["git", "rev-parse"] and command[-1] == "HEAD":
+            stdout = "0" * 40
+        return SimpleNamespace(returncode=0, stdout=stdout)
     return SimpleNamespace(returncode=0, stdout=b"")
 
 
@@ -506,6 +514,16 @@ class TestSelectedSingleModelAttempt:
         assert patch_path.read_bytes().startswith(b"diff --git")
         assert issues[0]["selected_fix_patch"] == str(patch_path)
         assert issues[0]["status"] == "open"
+        # Retention records what a later apply needs to verify the exact bytes.
+        provenance = issues[0]["fix_patch_provenance"]
+        assert provenance["prefix"] == "selected-fix"
+        assert provenance["finding_ids"] == [SELECTED_ID]
+        assert isinstance(provenance["base"], str) and provenance["base"]
+        assert provenance["patch_sha256"] == hashlib.sha256(patch_path.read_bytes()).hexdigest()
+        assert provenance["checks_sha256"] == checks_digest({"baseline": list(BASELINE_CMD)})
+        # The lane's validation policy is replayed by a later apply.
+        assert provenance["discovery_scope"] == "python"
+        assert provenance["allow_unchanged_baseline_failures"] is True
         assert any(call.args[0] == ["git", "diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD"]
                    for call in sub_run.call_args_list)
         assert str(sub_run.call_args.kwargs["cwd"]).startswith(str(ctx.worktree_root))

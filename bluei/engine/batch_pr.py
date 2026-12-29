@@ -501,6 +501,24 @@ def process_batch(
                 prefix="batch-fix",
                 expected_signature=candidate.get("candidate_signature"),
             )
+            from bluei.engine.retained_patches import PROVENANCE_KEY, build_provenance
+
+            # One shared patch covers every member; record what a later
+            # apply needs to verify the exact bytes for all of them. Batch
+            # patches live next to the batch state file, not under the
+            # repository state directory, so they are recorded by absolute
+            # path and apply trusts only the default batch directory or the
+            # workspace to contain them.
+            provenance = build_provenance(
+                patch_path=patch_path, state_dir=None,
+                base=candidate_base, checks=baseline_checks, prefix="batch-fix",
+                finding_ids=[f.finding_id for f in batch.findings],
+                issue_ids=[i.get("id") or i.get("finding_id") for i in batch.issues],
+                allow_unchanged_baseline_failures=getattr(
+                    args, "allow_unchanged_baseline_failures", False
+                ),
+                discovery_scope=getattr(args, "discovery_scope", "repository"),
+            )
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             batch.status = BatchStatus.FAILED.value
             _append_text(
@@ -518,7 +536,12 @@ def process_batch(
             from bluei.engine.issue_lifecycle import set_issue_status
 
             for issue in batch.issues:
+                # One pending pointer at a time; an older solo or selected
+                # pointer must not shadow the batch patch recorded just now.
+                for stale_key in ("verified_fix_patch", "selected_fix_patch"):
+                    issue.pop(stale_key, None)
                 issue["verified_fix_patch"] = str(patch_path)
+                issue[PROVENANCE_KEY] = dict(provenance)
                 issue_id = issue.get("id") or issue.get("finding_id") or ""
                 if issue_id:
                     m.issue_patches[issue_id] = str(patch_path)

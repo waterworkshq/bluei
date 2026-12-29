@@ -648,6 +648,12 @@ def _cmd_fix_preview(name: str, passthrough: list[str]) -> int:
     return result["exit_code"]
 
 
+def _cmd_patches(name: str, passthrough: list[str]) -> int:
+    from bin.cmd_patches import _cmd_patches as _impl
+
+    return _impl(name, passthrough)
+
+
 def _cmd_dashboard(rest: list[str]) -> int:
     from bin.cmd_report import _cmd_dashboard as _impl
 
@@ -724,6 +730,7 @@ def main():
         "install-hook",
         "install-cron",
         "fix-preview",
+        "patches",
     ):
         if rest and rest[0] == "--repo" and len(rest) > 1:
             name = rest[1]
@@ -744,6 +751,7 @@ def main():
             "install-hook": _cmd_install_hook,
             "install-cron": _cmd_install_cron,
             "fix-preview": _cmd_fix_preview,
+            "patches": _cmd_patches,
         }
         fn = handlers[cmd]
         if cmd == "duster":
