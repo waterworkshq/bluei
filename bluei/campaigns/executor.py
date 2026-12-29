@@ -170,8 +170,21 @@ def campaign_lock(store: CampaignStateManager, campaign_id: str) -> Iterator[Pat
     try:
         yield lock_path
     finally:
-        os.close(lock_fd)
-        lock_path.unlink(missing_ok=True)
+        try:
+            # Only remove the lock this descriptor created: a stale holder
+            # must never unlink a successor's replacement lock.
+            fd_stat = os.fstat(lock_fd)
+            path_stat = os.stat(lock_path)
+            owned = (fd_stat.st_dev, fd_stat.st_ino) == (
+                path_stat.st_dev,
+                path_stat.st_ino,
+            )
+        except OSError:
+            owned = False
+        finally:
+            os.close(lock_fd)
+        if owned:
+            lock_path.unlink(missing_ok=True)
 
 
 class CampaignExecutor:

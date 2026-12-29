@@ -17,6 +17,7 @@ from bluei.campaigns.recovery import (
     CampaignRecoveryError,
     ExcessFindingFixedEvent,
     MissingPhaseEvent,
+    _append_recovery_event,
     reconcile_campaign,
 )
 from bluei.campaigns.state import CampaignStateManager
@@ -511,10 +512,17 @@ def test_reconcile_returns_report_when_recovery_event_append_fails(
     patches_dir.mkdir(parents=True)
     (patches_dir / "campaign-fix-orphan.patch").write_text("diff\n", encoding="utf-8")
 
-    def fail_append(*args, **kwargs):
-        raise OSError("read-only filesystem")
+    # The event is written through one O_NOFOLLOW descriptor; fail that write.
+    from bluei.campaigns import recovery as recovery_module
 
-    monkeypatch.setattr(store, "append_event", fail_append)
+    real_open = recovery_module.os.open
+
+    def fail_open(path, flags, *args, **kwargs):
+        if flags & os.O_WRONLY and str(path).endswith("events.jsonl"):
+            raise OSError("read-only filesystem")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(recovery_module.os, "open", fail_open)
 
     with caplog.at_level(logging.WARNING, logger="bluei.campaigns.recovery"):
         report = reconcile_campaign(store, campaign.campaign_id)
@@ -859,6 +867,37 @@ def test_cli_unreadable_events_file_exits_1_without_traceback(
         assert result.returncode == 1, f"{subargs}: {result.stderr}"
         assert "bluei: campaign recovery failed:" in result.stderr
         assert "Traceback" not in result.stderr
+
+
+def test_campaign_lock_release_keeps_a_successors_replacement_lock(tmp_path: Path) -> None:
+    """Releasing a lock whose file was replaced must not unlink the successor's."""
+    repos_dir, campaign_dir, campaign_id = _create_cli_campaign(tmp_path)
+    lock_path = campaign_dir / "campaign.lock"
+    with campaign_lock(CampaignStateManager(repos_dir / "demo" / "state" / "campaigns"), campaign_id):
+        assert lock_path.exists()
+        lock_path.unlink()
+        lock_path.write_text("successor\n")
+    assert lock_path.exists()
+    assert lock_path.read_text() == "successor\n"
+    lock_path.unlink()
+
+
+def test_recovery_append_refuses_a_symlink_swapped_after_the_check(tmp_path: Path, monkeypatch) -> None:
+    """A symlink swapped in after the islink check is refused with ELOOP and
+    the target is never written through."""
+    repos_dir, campaign_dir, campaign_id = _create_cli_campaign(tmp_path)
+    events_file = campaign_dir / "events.jsonl"
+    target = tmp_path / "target.jsonl"
+    target.write_text("keep\n")
+    events_file.unlink()
+    events_file.symlink_to(target)
+    real_islink = os.path.islink
+    monkeypatch.setattr(
+        os.path, "islink", lambda p: False if Path(p) == events_file else real_islink(p)
+    )
+    store = CampaignStateManager(repos_dir / "demo" / "state" / "campaigns")
+    _append_recovery_event(store, campaign_id, events_file, [], {"k": "v"})
+    assert target.read_text() == "keep\n"
 
 
 def test_reconcile_tolerates_non_string_phase_id_in_torn_event(tmp_path: Path) -> None:

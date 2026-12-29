@@ -408,16 +408,15 @@ def _append_recovery_event(
                 if os.fstat(handle.fileno()).st_size > 0:
                     handle.seek(-1, os.SEEK_END)
                     needs_newline = handle.read(1) != b"\n"
-        if not needs_newline:
-            store.append_event(campaign_id, RECOVERY_EVENT, payload)
-            return
-        # Prefix a newline boundary without rewriting existing bytes so the
-        # recovery event lands as valid JSONL instead of fusing onto a torn line.
         record = {
             "ts": now_iso(),
             "event": RECOVERY_EVENT,
             "payload": payload,
         }
+        # Both branches write through one O_NOFOLLOW descriptor so a symlink
+        # swapped in after the islink check is refused (ELOOP), never followed.
+        # A leading newline boundary keeps the event valid JSONL when the
+        # file ends on a torn line, without rewriting any existing byte.
         events_file.parent.mkdir(parents=True, exist_ok=True)
         wfd = os.open(
             str(events_file),
@@ -425,7 +424,9 @@ def _append_recovery_event(
             0o644,
         )
         with os.fdopen(wfd, "a", encoding="utf-8") as handle:
-            handle.write("\n" + json.dumps(record, sort_keys=True) + "\n")
+            handle.write(
+                ("\n" if needs_newline else "") + json.dumps(record, sort_keys=True) + "\n"
+            )
     except OSError:
         _logger.warning(
             "Could not append %s event for campaign %s",
