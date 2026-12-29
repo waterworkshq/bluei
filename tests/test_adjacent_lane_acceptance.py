@@ -1010,6 +1010,30 @@ def test_validator_cache_uses_home_candidate_outside_worktree(tmp_path, monkeypa
     assert validation._validator_cache_dir(wt) == d
 
 
+def test_validator_cache_fallback_creation_errors_fail_closed(tmp_path, monkeypatch):
+    """A RuntimeError from the last-resort mkdtemp (e.g. a symlink loop in
+    TMPDIR) surfaces as an OSError and leaves nothing behind."""
+    import tempfile as _tempfile
+
+    from bluei.engine import validation
+
+    validation._VALIDATOR_CACHE_DIRS.clear()
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(_tempfile, "tempdir", None)
+
+    def _loop(*args, **kwargs):
+        raise RuntimeError("symlink loop")
+
+    monkeypatch.setattr(_tempfile, "mkdtemp", _loop)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    with pytest.raises(OSError, match="validator cache directory unavailable"):
+        validation._validator_cache_dir(wt)
+    assert not list(tmp_path.rglob("bluei-validator-cache-*"))
+    assert validation._VALIDATOR_CACHE_DIRS == {}
+
+
 def test_validator_cache_fallback_inside_worktree_fails_closed(tmp_path, monkeypatch):
     from bluei.engine import validation
 

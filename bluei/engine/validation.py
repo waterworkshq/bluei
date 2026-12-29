@@ -198,8 +198,16 @@ def _validator_cache_dir(worktree: Path) -> Path:
         except (OSError, RuntimeError):
             continue
     else:
-        path = Path(tempfile.mkdtemp(prefix="bluei-validator-cache-"))
-        if path.resolve().is_relative_to(wt):
+        path = None
+        try:
+            path = Path(tempfile.mkdtemp(prefix="bluei-validator-cache-"))
+            inside_worktree = path.resolve().is_relative_to(wt)
+        except (OSError, RuntimeError) as exc:
+            # Symlink loops surface as RuntimeError; nothing may be left behind.
+            if path is not None:
+                shutil.rmtree(path, ignore_errors=True)
+            raise OSError(f"validator cache directory unavailable for worktree {wt}: {exc}") from exc
+        if inside_worktree:
             shutil.rmtree(path, ignore_errors=True)
             raise OSError(
                 f"validator cache directory resolved inside worktree {wt}; "
