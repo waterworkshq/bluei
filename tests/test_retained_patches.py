@@ -137,6 +137,30 @@ class TestProvenance:
                 prefix="local-fix", finding_ids=[], issue_ids=[],
             )
 
+    def test_is_applicable_mirrors_the_resolver(self, tmp_path):
+        """`list` promises exactly what apply accepts: a relative location for
+        solo/selected patches, an absolute one for batch patches only."""
+        repo = _repo(tmp_path)
+        state_dir = tmp_path / "state"
+        patch = _retain(repo, state_dir)
+        solo = rp.build_provenance(
+            patch_path=patch, state_dir=state_dir, base=None, checks=_checks(),
+            prefix="local-fix", finding_ids=["f1"], issue_ids=[],
+        )
+        assert rp.is_applicable(solo) is True
+        assert rp.is_applicable(None) is False
+        assert rp.is_applicable({**solo, "patch_sha256": None}) is False
+        # A solo record demoted to an absolute location: apply refuses it, so
+        # list must not call it applicable.
+        demoted = {**solo, "patch_rel": None, "patch_path": str(patch)}
+        assert rp.is_applicable(demoted) is False
+        batch = {**solo, "patch_rel": None, "patch_path": str(tmp_path / "batch-fix-x.patch"),
+                 "prefix": "batch-fix", "patch_name": "batch-fix-x.patch"}
+        assert rp.is_applicable(batch) is True
+        assert rp.is_applicable({**batch, "prefix": "local-fix"}) is False
+        assert rp.is_applicable({**batch, "patch_path": str(tmp_path / "other.patch")}) is False
+        assert rp.is_applicable({**solo, "patch_name": "campaign-fix-x.patch"}) is False
+
 
 # ---------------------------------------------------------------------------
 # Apply and discard: a real checkout, real checks, a real retained patch.

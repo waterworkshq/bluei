@@ -217,14 +217,11 @@ def _trusted_roots(workspace: Optional[Path]) -> list:
     return roots
 
 
-def resolve_patch(state_dir: Path, provenance: Dict[str, Any],
-                  workspace: Optional[Path] = None) -> Path:
-    """Locate a retained patch, inside repository state or a trusted root only.
+def _recorded_location(provenance: Dict[str, Any]) -> tuple:
+    """Validate the record's shape and return ``(patch_rel, patch_path)``.
 
-    Solo and selected patches are recorded relative to the repository state
-    directory. Batch patches are retained next to the batch state file, which
-    is not the repository state directory, so they are recorded by absolute
-    path and accepted only under a trusted root.
+    Pure: no filesystem access, so ``list`` can ask the same question the
+    resolver asks without touching a checkout.
     """
     rel = provenance.get("patch_rel")
     absolute = provenance.get("patch_path")
@@ -234,11 +231,7 @@ def resolve_patch(state_dir: Path, provenance: Dict[str, Any],
     if Path(name).name != name or not any(name.startswith(prefix + "-") for prefix in PATCH_PREFIXES):
         raise PatchRefusal("patch name does not identify a supported retained patch")
     if isinstance(rel, str) and rel:
-        state_dir = Path(state_dir).resolve()
-        path = state_dir / rel
-        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(state_dir):
-            raise PatchRefusal("retained patch is missing or escapes repository state")
-        return path
+        return rel, None
     if not isinstance(absolute, str) or not absolute:
         raise PatchRefusal("patch is not recorded under repository state; apply refuses it")
     # Absolute retention is batch-only: solo and selected patches always live
@@ -248,9 +241,41 @@ def resolve_patch(state_dir: Path, provenance: Dict[str, Any],
             "patch is not recorded under repository state; apply refuses it "
             "(absolute paths are trusted only for batch-fix patches)"
         )
-    path = Path(absolute)
-    if path.name != name:
+    if Path(absolute).name != name:
         raise PatchRefusal("recorded patch path and name disagree")
+    return None, absolute
+
+
+def is_applicable(provenance: Optional[Dict[str, Any]]) -> bool:
+    """Whether apply would accept this retention record's shape (digest and
+    location); the resolver still checks the file itself."""
+    if not isinstance(provenance, dict) or not provenance.get("patch_sha256"):
+        return False
+    try:
+        _recorded_location(provenance)
+    except PatchRefusal:
+        return False
+    return True
+
+
+def resolve_patch(state_dir: Path, provenance: Dict[str, Any],
+                  workspace: Optional[Path] = None) -> Path:
+    """Locate a retained patch, inside repository state or a trusted root only.
+
+    Solo and selected patches are recorded relative to the repository state
+    directory. Batch patches are retained next to the batch state file, which
+    is not the repository state directory, so they are recorded by absolute
+    path and accepted only under a trusted root.
+    """
+    name = provenance.get("patch_name")
+    rel, absolute = _recorded_location(provenance)
+    if rel is not None:
+        state_dir = Path(state_dir).resolve()
+        path = state_dir / rel
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(state_dir):
+            raise PatchRefusal("retained patch is missing or escapes repository state")
+        return path
+    path = Path(absolute)
     resolved = path.resolve()
     if path.is_symlink() or not path.is_file() or not any(
         resolved.is_relative_to(root.resolve()) for root in _trusted_roots(workspace)

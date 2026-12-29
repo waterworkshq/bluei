@@ -86,11 +86,8 @@ def _parse(rest: list[str]) -> Optional[dict]:
 
 def _describe(issue: dict, pointer: str, provenance_key: str) -> dict:
     provenance = issue.get(provenance_key) or {}
-    # Applicable means the retention record is complete: batch patches are
-    # recorded by absolute path, solo and selected ones relative to state.
-    applicable = bool(
-        provenance.get("patch_sha256") and (provenance.get("patch_rel") or provenance.get("patch_path"))
-    )
+    from bluei.engine.retained_patches import is_applicable
+
     return {
         "issue_id": issue.get("id"),
         "finding_id": issue.get("finding_id"),
@@ -102,7 +99,9 @@ def _describe(issue: dict, pointer: str, provenance_key: str) -> dict:
         "prefix": provenance.get("prefix"),
         "base": provenance.get("base"),
         "retained_at": provenance.get("retained_at"),
-        "applicable": applicable,
+        # The same shape test the resolver applies, so list never promises
+        # more than apply will accept.
+        "applicable": is_applicable(provenance),
     }
 
 
@@ -142,7 +141,7 @@ def _cmd_patches(name: str, passthrough: list[str]) -> int:
         else:
             print(f"Pending patches for {name} ({len(rows)} issue(s)):")
             for row in rows:
-                flag = "" if row["applicable"] else "  (no provenance: discard and re-run)"
+                flag = "" if row["applicable"] else "  (cannot be applied: discard and re-run)"
                 print(f"  {row['finding_id']}  {row['status']:<18} {row['rule']:<16} "
                       f"{row['path']}:{row['line']}  {row['patch']}{flag}")
         return EXIT_OK

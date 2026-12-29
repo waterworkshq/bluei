@@ -580,7 +580,7 @@ def test_patches_apply_commits_exact_bytes_and_resolves_the_issue(tmp_path):
     listing = _patches_cmd(ws, "ordinary-lib", "patches-list", "list")
     assert listing.returncode == 0, listing.stderr
     assert finding_id in listing.stdout and patch.name in listing.stdout
-    assert "no provenance" not in listing.stdout
+    assert "cannot be applied" not in listing.stdout
 
     # Dry run is the default: verifies, reports, changes nothing.
     dry = _patches_cmd(ws, "ordinary-lib", "patches-dry", "apply", finding_id)
