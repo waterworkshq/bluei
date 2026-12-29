@@ -11,6 +11,8 @@ from bluei.campaigns.executor import CampaignExecutor
 from bluei.campaigns.planner import CampaignPlanner
 from bluei.campaigns.recovery import (
     RECOVERY_EVENT,
+    CampaignRecoveryError,
+    ExcessFindingFixedEvent,
     MissingPhaseEvent,
     reconcile_campaign,
 )
@@ -538,11 +540,346 @@ def test_cli_status_prints_clean_and_inconsistent_recovery_reports(
 
     dirty_status = _run_cli(repos_dir, "status", campaign_id)
     assert dirty_status.returncode == 0
+    assert "Last event: campaign.created" in dirty_status.stdout
     assert "Recovery: inconsistencies found" in dirty_status.stdout
     assert "orphan patch: patches/campaign-fix-orphan.patch" in dirty_status.stdout
     assert "torn event log: 1 invalid line(s)" in dirty_status.stdout
     assert orphan.exists()
-    assert events_file.read_bytes().startswith(torn_bytes)
+    assert events_file.read_bytes() == torn_bytes
+
+
+def test_cli_status_invalid_utf8_events_is_read_only(tmp_path: Path) -> None:
+    repos_dir, campaign_dir, campaign_id = _create_cli_campaign(tmp_path)
+    events_file = campaign_dir / "events.jsonl"
+    raw_bytes = events_file.read_bytes() + b"\xff\xfe\n"
+    events_file.write_bytes(raw_bytes)
+
+    result = _run_cli(repos_dir, "status", campaign_id)
+
+    assert result.returncode == 0
+    assert "Last event: (event log unreadable)" in result.stdout
+    assert "Recovery: inconsistencies found" in result.stdout
+    assert "torn event log: 1 invalid line(s)" in result.stdout
+    assert events_file.read_bytes() == raw_bytes
+
+
+def test_cli_status_prints_real_last_event_not_recovery_identified(
+    tmp_path: Path,
+) -> None:
+    repos_dir, campaign_dir, campaign_id = _create_cli_campaign(tmp_path)
+    assert _run_cli(repos_dir, "pause", campaign_id, "--reason", "hold").returncode == 0
+    patches_dir = campaign_dir / "patches"
+    patches_dir.mkdir(parents=True)
+    (patches_dir / "campaign-fix-orphan.patch").write_text("diff\n", encoding="utf-8")
+    events_file = campaign_dir / "events.jsonl"
+    events_before = events_file.read_bytes()
+
+    result = _run_cli(repos_dir, "status", campaign_id)
+
+    assert result.returncode == 0
+    assert "Last event: campaign.paused" in result.stdout
+    assert f"Last event: {RECOVERY_EVENT}" not in result.stdout
+    assert "orphan patch: patches/campaign-fix-orphan.patch" in result.stdout
+    assert events_file.read_bytes() == events_before
+
+
+def test_cli_status_and_resume_skip_when_campaign_lock_held(tmp_path: Path) -> None:
+    repos_dir, campaign_dir, campaign_id = _create_cli_campaign(tmp_path)
+    assert _run_cli(repos_dir, "pause", campaign_id, "--reason", "hold").returncode == 0
+    patches_dir = campaign_dir / "patches"
+    patches_dir.mkdir(parents=True)
+    (patches_dir / "campaign-fix-orphan.patch").write_text("diff\n", encoding="utf-8")
+    lock_path = campaign_dir / "campaign.lock"
+    lock_path.write_text("", encoding="utf-8")
+    events_file = campaign_dir / "events.jsonl"
+    campaign_file = campaign_dir / "campaign.json"
+    events_before = events_file.read_bytes()
+    campaign_before = campaign_file.read_bytes()
+
+    status_result = _run_cli(repos_dir, "status", campaign_id)
+    assert status_result.returncode == 0
+    assert "Recovery: skipped (campaign lock held)" in status_result.stdout
+    assert "inconsistencies found" not in status_result.stdout
+    assert events_file.read_bytes() == events_before
+    assert campaign_file.read_bytes() == campaign_before
+    assert lock_path.exists()
+
+    resume_result = _run_cli(repos_dir, "resume", campaign_id)
+    assert resume_result.returncode == 2
+    assert "Recovery: skipped (campaign lock held)" in resume_result.stderr
+    assert events_file.read_bytes() == events_before
+    assert campaign_file.read_bytes() == campaign_before
+    assert lock_path.exists()
+
+
+def test_cli_run_dry_run_reconciles_in_executor_with_single_recovery_event(
+    tmp_path: Path,
+) -> None:
+    repos_dir, campaign_dir, campaign_id = _create_cli_campaign(tmp_path)
+    patches_dir = campaign_dir / "patches"
+    patches_dir.mkdir(parents=True)
+    (patches_dir / "campaign-fix-orphan.patch").write_text("diff\n", encoding="utf-8")
+    campaign_file = campaign_dir / "campaign.json"
+    campaign_before = campaign_file.read_bytes()
+
+    first = _run_cli(repos_dir, "run", campaign_id, "--dry-run")
+    second = _run_cli(repos_dir, "run", campaign_id, "--dry-run")
+
+    for res in (first, second):
+        assert res.returncode == 2
+        assert f"refusing to run campaign '{campaign_id}'" in res.stderr
+        assert "patches/campaign-fix-orphan.patch" in res.stderr
+    assert not (campaign_dir / "campaign.lock").exists()
+    assert campaign_file.read_bytes() == campaign_before
+    events = [
+        json.loads(line)
+        for line in (campaign_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    recovery_events = [e for e in events if e["event"] == RECOVERY_EVENT]
+    assert len(recovery_events) == 1
+    assert recovery_events[0]["payload"]["orphan_patches"] == [
+        "patches/campaign-fix-orphan.patch"
+    ]
+
+
+def test_executor_run_direct_raises_recovery_error_and_releases_lock(
+    tmp_path: Path,
+) -> None:
+    store = CampaignStateManager(tmp_path / "campaigns")
+    campaign = _make_campaign()
+    store.save(campaign)
+    campaign_dir = store.campaigns_dir / campaign.campaign_id
+    patches_dir = campaign_dir / "patches"
+    patches_dir.mkdir(parents=True)
+    (patches_dir / "campaign-fix-orphan.patch").write_text("diff\n", encoding="utf-8")
+
+    with pytest.raises(CampaignRecoveryError) as exc_info:
+        CampaignExecutor(store).run(campaign.campaign_id, dry_run=True)
+
+    assert exc_info.value.report.orphan_patches == (
+        "patches/campaign-fix-orphan.patch",
+    )
+    assert not (campaign_dir / "campaign.lock").exists()
+    assert store.load(campaign.campaign_id).status == CampaignStatus.planning
+    recovery_events = [
+        e for e in store.events(campaign.campaign_id) if e["event"] == RECOVERY_EVENT
+    ]
+    assert len(recovery_events) == 1
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["missing", "empty", "non_string", "outside", "symlink", "directory"],
+)
+def test_reconcile_reports_missing_or_invalid_finding_fixed_patch(
+    tmp_path: Path, monkeypatch, mutation: str
+) -> None:
+    store, campaign, campaign_dir, _ = _run_live_phase(tmp_path, monkeypatch)
+    events_file = campaign_dir / "events.jsonl"
+    outside_patch = tmp_path / "outside.patch"
+    outside_patch.write_text("diff\n", encoding="utf-8")
+    records = [
+        json.loads(line)
+        for line in events_file.read_text(encoding="utf-8").splitlines()
+    ]
+    fixed_record = next(r for r in records if r["event"] == "finding.fixed")
+    original_patch = Path(fixed_record["payload"]["patch"])
+    assert original_patch.is_file()
+
+    if mutation == "missing":
+        original_patch.unlink()
+    elif mutation == "empty":
+        fixed_record["payload"]["patch"] = ""
+    elif mutation == "non_string":
+        fixed_record["payload"]["patch"] = 123
+    elif mutation == "outside":
+        fixed_record["payload"]["patch"] = str(outside_patch)
+    elif mutation == "symlink":
+        link_path = original_patch.parent / "link.patch"
+        link_path.symlink_to(original_patch)
+        fixed_record["payload"]["patch"] = str(link_path)
+    else:
+        dir_path = original_patch.parent / "patch-dir"
+        dir_path.mkdir()
+        fixed_record["payload"]["patch"] = str(dir_path)
+
+    events_file.write_text(
+        "\n".join(json.dumps(r, sort_keys=True) for r in records) + "\n",
+        encoding="utf-8",
+    )
+
+    report = reconcile_campaign(store, campaign.campaign_id, record_event=False)
+
+    assert report.has_inconsistencies
+    assert len(report.missing_patches) == 1
+    assert "missing patch:" in "\n".join(report.format_lines())
+    assert "missing patch(es)" in report.summary()
+
+    # Exercise CLI status (read-only) and resume (exit 2) against the same state layout.
+    repos_dir = tmp_path / "repos"
+    cli_store = CampaignStateManager(repos_dir / "demo" / "state" / "campaigns")
+    cli_campaign = store.load(campaign.campaign_id)
+    cli_campaign.status = CampaignStatus.paused
+    cli_store.save(cli_campaign)
+    cli_dir = cli_store.campaigns_dir / cli_campaign.campaign_id
+    if (campaign_dir / "patches").exists():
+        import shutil
+
+        shutil.copytree(campaign_dir / "patches", cli_dir / "patches", symlinks=True)
+    cli_events = cli_dir / "events.jsonl"
+    cli_events.write_bytes(events_file.read_bytes().replace(
+        str(campaign_dir / "patches").encode("utf-8"),
+        str(cli_dir / "patches").encode("utf-8"),
+    ))
+    events_before = cli_events.read_bytes()
+
+    status_result = _run_cli(repos_dir, "status", cli_campaign.campaign_id)
+    assert status_result.returncode == 0
+    assert "Recovery: inconsistencies found" in status_result.stdout
+    assert "missing patch:" in status_result.stdout
+    assert cli_events.read_bytes() == events_before
+
+    resume_result = _run_cli(repos_dir, "resume", cli_campaign.campaign_id)
+    assert resume_result.returncode == 2
+    assert "missing patch:" in resume_result.stderr
+
+
+def test_reconcile_reports_excess_finding_fixed_events(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store, campaign, campaign_dir, _ = _run_live_phase(tmp_path, monkeypatch)
+    phase_id = campaign.phases[0].phase_id
+    events_file = campaign_dir / "events.jsonl"
+    lines = events_file.read_text(encoding="utf-8").splitlines()
+    fixed_line = next(line for line in lines if json.loads(line)["event"] == "finding.fixed")
+    lines.append(fixed_line)
+    events_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    report = reconcile_campaign(store, campaign.campaign_id)
+
+    assert report.has_inconsistencies
+    assert report.excess_finding_fixed_events == (
+        ExcessFindingFixedEvent(phase_id=phase_id, expected=1, observed=2),
+    )
+    assert "excess finding.fixed event(s)" in report.summary()
+    assert "excess event:" in "\n".join(report.format_lines())
+    recovery_events = [
+        e for e in store.events(campaign.campaign_id) if e["event"] == RECOVERY_EVENT
+    ]
+    assert len(recovery_events) == 1
+    assert recovery_events[0]["payload"]["excess_finding_fixed_events"] == [
+        {"phase_id": phase_id, "expected": 1, "observed": 2}
+    ]
+
+
+def test_reconcile_torn_middle_line_parses_later_events_and_splits_lf_only(
+    tmp_path: Path,
+) -> None:
+    store = CampaignStateManager(tmp_path / "campaigns")
+    campaign = _make_campaign()
+    store.save(campaign)
+    CampaignExecutor(store).run(campaign.campaign_id, dry_run=True)
+
+    events_file = store.campaigns_dir / campaign.campaign_id / "events.jsonl"
+    raw_lines = events_file.read_bytes().split(b"\n")
+    raw_lines = [line for line in raw_lines if line]
+    phase_completed_idx = next(
+        idx
+        for idx, line in enumerate(raw_lines)
+        if json.loads(line.decode("utf-8"))["event"] == "phase.completed"
+    )
+    torn_line = b'{"event": "broken"\r{"event": "smuggled"}'
+    raw_lines.insert(phase_completed_idx, torn_line)
+    raw_lines.append(b'{"a": 1}\x0b{"b": 2}')
+    events_file.write_bytes(b"\n".join(raw_lines) + b"\n")
+
+    report = reconcile_campaign(store, campaign.campaign_id)
+
+    assert report.torn_event_lines == 2
+    assert report.torn_event_line_numbers == (phase_completed_idx + 1, len(raw_lines))
+    assert report.missing_phase_events == ()
+
+
+def test_reconcile_clean_after_failed_validation_rollback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    worktree, target = _git_worktree(
+        tmp_path,
+        filename="app.py",
+        content="line_1 = 'bad'\n",
+    )
+    campaign = _make_campaign(filename="app.py", count=1)
+    campaign.phases[0].post_phase_checks = [[sys.executable, "-c", "import sys; sys.exit(1)"]]
+    store = CampaignStateManager(tmp_path / "campaigns")
+    store.save(campaign)
+    _mock_candidate_closure(monkeypatch)
+
+    def fix_runner(**kwargs):
+        target.write_text("line_1 = 'good'\n", encoding="utf-8")
+        return {"status": "success", "method": "unit-test"}
+
+    result = CampaignExecutor(
+        store,
+        fix_runner=fix_runner,
+        baseline_checks=_qualified_baseline(),
+    ).run(
+        campaign.campaign_id,
+        dry_run=False,
+        worktree_path=worktree,
+        require_clean_worktree=True,
+    )
+
+    assert result["status"] == CampaignStatus.paused
+    assert result["findings_fixed"] == 0
+    assert target.read_text(encoding="utf-8") == "line_1 = 'bad'\n"
+    events = store.events(campaign.campaign_id)
+    assert any(e["event"] == "phase.rollback.applied" for e in events)
+
+    report = reconcile_campaign(store, campaign.campaign_id)
+    assert report.is_clean
+
+
+@pytest.mark.parametrize("kind", ["directory", "dangling_symlink"])
+def test_cli_unreadable_events_file_exits_1_without_traceback(
+    tmp_path: Path, kind: str
+) -> None:
+    repos_dir, campaign_dir, campaign_id = _create_cli_campaign(tmp_path)
+    events_file = campaign_dir / "events.jsonl"
+    events_file.unlink()
+    if kind == "directory":
+        events_file.mkdir()
+    else:
+        events_file.symlink_to(campaign_dir / "does-not-exist.jsonl")
+
+    for subargs in (
+        ("status", campaign_id),
+        ("resume", campaign_id),
+        ("run", campaign_id, "--dry-run"),
+    ):
+        result = _run_cli(repos_dir, *subargs)
+        assert result.returncode == 1, f"{subargs}: {result.stderr}"
+        assert "bluei: campaign recovery failed:" in result.stderr
+        assert "Traceback" not in result.stderr
+
+
+def test_reconcile_reports_dangling_patches_symlink(tmp_path: Path) -> None:
+    repos_dir, campaign_dir, campaign_id = _create_cli_campaign(tmp_path)
+    assert _run_cli(repos_dir, "pause", campaign_id, "--reason", "hold").returncode == 0
+    patches_link = campaign_dir / "patches"
+    patches_link.symlink_to(campaign_dir / "missing-patches-dir")
+
+    store = CampaignStateManager(repos_dir / "demo" / "state" / "campaigns")
+    report = reconcile_campaign(store, campaign_id, record_event=False)
+    assert report.orphan_patches == ("patches",)
+    assert patches_link.is_symlink()
+
+    status_result = _run_cli(repos_dir, "status", campaign_id)
+    assert status_result.returncode == 0
+    assert "orphan patch: patches" in status_result.stdout
+
+    resume_result = _run_cli(repos_dir, "resume", campaign_id)
+    assert resume_result.returncode == 2
+    assert "orphan patch: patches" in resume_result.stderr
 
 
 @pytest.mark.parametrize("kind", ["orphan_patch", "torn_events", "missing_events"])
