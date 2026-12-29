@@ -6,13 +6,13 @@ from typing import Any, Dict, List, Tuple
 from bluei.engine.models import Finding, canonical_ruff_rule, stable_finding_id
 from bluei.engine.state import (
     _append_text,
+    _is_valid_column,
     append_findings,
     count_actionable_issues,
     filter_findings_by_cooldown,
     guard_open_issues,
     canonical_markdown_rule,
     _load_markdown_identities,
-    _load_ruff_ambiguous_legacy,
     _load_ruff_identities,
 )
 
@@ -129,8 +129,11 @@ def run_discover_phase(*args, **kwargs) -> DiscoverResult:
     if any(canonical_ruff_rule(finding.rule) for finding in findings):
         # Same loader contract as Markdown; snippets compare verbatim so
         # trailing-whitespace variants never merge into one alias group.
-        _load_ruff_identities(findings_file, aliases=aliases)
-        ambiguous_legacy = _load_ruff_ambiguous_legacy(findings_file)
+        _load_ruff_identities(
+            findings_file,
+            aliases=aliases,
+            ambiguous_legacy=ambiguous_legacy,
+        )
     if args.run_phase == "verify-only":
         return (findings, written_findings, [], [], [], blocked_reasons, cap_ok)
     issues_by_id: Dict[str, List[Dict[str, Any]]] = {}
@@ -155,7 +158,11 @@ def run_discover_phase(*args, **kwargs) -> DiscoverResult:
     routed_findings = []
     for finding in findings:
         ruff_rule = canonical_ruff_rule(str(finding.rule))
-        if ruff_rule is not None and ambiguous_legacy:
+        if (
+            ruff_rule is not None
+            and ambiguous_legacy
+            and _is_valid_column(finding.column)
+        ):
             legacy_key = (
                 str(finding.repo),
                 str(finding.path),

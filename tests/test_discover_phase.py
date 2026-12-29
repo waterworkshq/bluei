@@ -297,7 +297,7 @@ def _issue_for(finding_id, status="open"):
 
 
 def _ruff_alias_loader(group):
-    def _load(path, aliases=None):
+    def _load(path, aliases=None, ambiguous_legacy=None):
         for fid in group:
             aliases[fid] = set(group)
         return {}
@@ -566,3 +566,53 @@ class TestRuffAliasIdentity:
         assert eligible == [other]
         assert suppressed == []
         assert not any("alias conflict" in r for r in blocked)
+
+    @patch("bluei.engine.orchestrator.discover_findings")
+    def test_ruff_invalid_column_skips_legacy_ambiguity_lookup(
+        self, mock_discover, tmp_path
+    ):
+        from bluei.engine.commands.context import RunContext
+        from bluei.engine.models import stable_finding_id
+
+        repo = str(tmp_path)
+        msg = "non-crypto random"
+        legacy_id = stable_finding_id(repo, "app.py", 2, "ruff-s311", msg)
+        col1_id = stable_finding_id(repo, "app.py", 2, "ruff-s311", msg, column=1)
+        col18_id = stable_finding_id(repo, "app.py", 2, "ruff-s311", msg, column=18)
+        findings_file = tmp_path / "findings.jsonl"
+        findings_file.write_text(
+            "".join(
+                json.dumps({
+                    "finding_id": fid,
+                    "repo": repo,
+                    "path": "app.py",
+                    "line": 2,
+                    "column": col,
+                    "rule": "ruff-s311",
+                    "snippet": msg,
+                    "confidence": 0.88,
+                }) + "\n"
+                for fid, col in [(legacy_id, None), (col1_id, 1), (col18_id, 18)]
+            ),
+            encoding="utf-8",
+        )
+        # Invalid column (e.g. -1) must bypass the ambiguity lookup rather than
+        # normalizing to None and matching the columnless legacy record.
+        bad = _finding(
+            finding_id=legacy_id,
+            repo=repo, path="app.py", line=2, column=-1, rule="ruff-s311", snippet=msg,
+        )
+        mock_discover.return_value = [bad]
+        ctx = RunContext(
+            args=_args(), repo_path=tmp_path, log_file=tmp_path / "run.log",
+            findings_file=findings_file, docs_index_file=tmp_path / "docs.json",
+            status_file=tmp_path / "status.json", state={},
+            issues_data={"issues": []},
+            run_id="r5", run_issue_cycle=True, run_pr_cycle=False,
+        )
+
+        _, _, eligible, suppressed, _, blocked, _ = run_discover_phase(ctx)
+        assert eligible == [bad]
+        assert suppressed == []
+        assert not any("alias conflict" in r for r in blocked)
+        assert "finding-identity" not in ctx.detector_outcomes
