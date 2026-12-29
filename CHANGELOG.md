@@ -10,7 +10,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
-- Structural emergent rules now get a negative-evidence rate from `_negative_corpus_rate` using the existing structural matcher, so shadow runs record their real false-positive rate and structural rules can satisfy the activation gate. Empty negatives remain no evidence, and malformed Python negatives fail closed to no evidence (the gate stays unsatisfied) instead of producing a zero rate; text and regex measurement is unchanged.
+- Structural emergent rules now get a negative-evidence rate from `_negative_corpus_rate` using the existing structural matcher, so shadow runs record their real false-positive rate and structural rules can satisfy the activation gate. Empty negatives remain no evidence, malformed Python negatives fail closed to no evidence (the gate stays unsatisfied) instead of producing a zero rate, and an unusable structural pattern blob yields no evidence; text and regex measurement is unchanged.
 
 ### Added
 

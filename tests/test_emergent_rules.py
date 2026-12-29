@@ -1375,6 +1375,46 @@ class TestNegativeCorpusRateStructural:
         ) is None
         assert _negative_corpus_rate(replace(rule, language="javascript")) is None
 
+    def test_structural_unusable_blob_gets_no_evidence_and_gate_stays_unsatisfied(
+        self, tmp_path
+    ):
+        """A corrupt or hash-less blob cannot be evaluated: no evidence, never 0.0."""
+        base = self._structural_rule(negative_examples=['return "ok"'])
+        malformed = replace(
+            base,
+            rule_id="er-neg-struct-malformed",
+            detection_pattern=replace(base.detection_pattern, ast_pattern="{"),
+        )
+        empty_object = replace(
+            base,
+            rule_id="er-neg-struct-empty",
+            detection_pattern=replace(base.detection_pattern, ast_pattern="{}"),
+        )
+        no_hash = replace(
+            base,
+            rule_id="er-neg-struct-no-hash",
+            detection_pattern=replace(
+                base.detection_pattern,
+                ast_pattern=json.dumps({"canonical_snippet": "pass"}),
+            ),
+        )
+        assert _negative_corpus_rate(malformed) is None
+        assert _negative_corpus_rate(empty_object) is None
+        assert _negative_corpus_rate(no_hash) is None
+
+        store = EmergentRuleStore(tmp_path / "rules.json")
+        store.save([malformed])
+        result = store.record_shadow_run(
+            malformed.rule_id,
+            matches=2,
+            false_positives=0,
+            min_shadow_runs=1,
+            max_false_positive_rate=0.2,
+        )
+
+        assert result["status"] == "tentative"
+        assert result["false_positive_rate"] is None
+
     def test_structural_matching_negatives_produce_expected_rate(self, tmp_path):
         store = EmergentRuleStore(tmp_path / "rules.json")
         rule = self._structural_rule(

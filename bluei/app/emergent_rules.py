@@ -846,7 +846,9 @@ def _negative_corpus_rate(rule: EmergentRule) -> float | None:
     if pattern.detection_type == DetectionType.STRUCTURAL:
         # Mirror the shadow scanner's own preconditions (python + ast blob):
         # a matcher that cannot evaluate yields no evidence, never a clean 0.0.
-        if not examples or rule.language != "python" or not pattern.ast_pattern:
+        if not examples or rule.language != "python":
+            return None
+        if _usable_structural_blob(pattern.ast_pattern) is None:
             return None
         for example in examples:
             try:
@@ -911,6 +913,23 @@ def measure_false_positives(rule: EmergentRule) -> int:
     return count
 
 
+def _usable_structural_blob(ast_pattern: str | None) -> dict | None:
+    """Return the parsed ast blob when it is usable, else ``None``.
+
+    A structural matcher can only evaluate a JSON object carrying a truthy
+    ``hash``; invalid JSON, non-objects, and hash-less objects are unusable.
+    """
+    if not ast_pattern:
+        return None
+    try:
+        blob = json.loads(ast_pattern)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(blob, dict) or not blob.get("hash"):
+        return None
+    return blob
+
+
 def _measure_structural_fps(rule: EmergentRule) -> int:
     """Count STRUCTURAL matches among ``rule.negative_examples``.
 
@@ -919,20 +938,12 @@ def _measure_structural_fps(rule: EmergentRule) -> int:
     its fuzzy similarity to ``canonical_snippet`` clears the rule's threshold.
     Non-Python / malformed blobs count zero (AC-P4-4 — no crash).
     """
-    ast_blob = rule.detection_pattern.ast_pattern
-    if not ast_blob:
+    blob = _usable_structural_blob(rule.detection_pattern.ast_pattern)
+    if blob is None:
         return 0
-    try:
-        blob = json.loads(ast_blob)
-    except (ValueError, TypeError):
-        return 0
-    if not isinstance(blob, dict):
-        return 0
-    target_hash = blob.get("hash")
+    target_hash = blob["hash"]
     canonical = blob.get("canonical_snippet") or ""
     language = rule.language or blob.get("language") or "python"
-    if not target_hash:
-        return 0
     threshold = get_fuzzy_threshold(rule.rule_id)
     count = 0
     for example in rule.negative_examples:
