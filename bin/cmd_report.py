@@ -57,6 +57,32 @@ def _cmd_report(name: str, passthrough: list[str]):
     repo_path = str(repo.config.path)
     repos_dir = config_mgr.repos_dir
 
+    if _has_flag(passthrough, "--funnel"):
+        from bluei.engine.funnel import load_outcome_funnel, render_funnel_text
+
+        if fmt not in ("text", "json"):
+            print(
+                "bluei: report --funnel supports --format text or json",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            funnel = load_outcome_funnel(repos_dir / name / "state")
+        except Exception as exc:
+            print(f"bluei: report generation failed: {exc}", file=sys.stderr)
+            return 1
+        output_text = (
+            _json.dumps(funnel, indent=2, default=str)
+            if fmt == "json"
+            else render_funnel_text(funnel)
+        )
+        if output:
+            Path(output).write_text(output_text)
+            print(f"Report written to {output}")
+        else:
+            print(output_text)
+        return 0
+
     try:
         data = extract_report_data(repo_path, name, repos_dir=repos_dir, days=days)
     except Exception as exc:
