@@ -8,7 +8,14 @@ from typing import Any, Dict, List, Optional, Tuple
 import subprocess
 import time
 
-from bluei.engine.models import Finding, FixEngine, IssueStatus, now_iso, canonical_ruff_rule
+from bluei.engine.models import (
+    Finding,
+    FixEngine,
+    IssueStatus,
+    now_iso,
+    canonical_ruff_rule,
+    stable_finding_id,
+)
 from bluei.engine.state import (
     NON_ACTIONABLE_ISSUE_STATUSES,
     _append_text,
@@ -142,6 +149,7 @@ def _select_candidates(
     issues_data: Dict[str, Any],
     fresh_findings: Optional[List[Finding]] = None,
     detector_outcomes: Optional[Dict[str, Dict[str, Any]]] = None,
+    blocked_reasons: Optional[List[str]] = None,
 ) -> Tuple[List[Tuple[Dict[str, Any], Finding]], int]:
     """Phase A: walk the issue queue, filter and classify each issue.
 
@@ -151,12 +159,21 @@ def _select_candidates(
     candidates: List[Tuple[Dict[str, Any], Finding]] = []
     escalated = 0
     aliases: Dict[str, set[str]] = {}
+    ambiguous_legacy: Dict[Tuple[str, str, Any, str, str], str] = {}
     by_fresh_id: Dict[str, List[Finding]] = {}
     if fresh_findings is not None:
-        from bluei.engine.state import _load_markdown_identities, _load_ruff_identities
+        from bluei.engine.state import (
+            _is_valid_column,
+            _load_markdown_identities,
+            _load_ruff_identities,
+        )
 
         _load_markdown_identities(findings_file, aliases=aliases)
-        _load_ruff_identities(findings_file, aliases=aliases)
+        _load_ruff_identities(
+            findings_file,
+            aliases=aliases,
+            ambiguous_legacy=ambiguous_legacy,
+        )
         for fresh in fresh_findings:
             by_fresh_id.setdefault(fresh.finding_id, []).append(fresh)
         active_ids = [
@@ -210,9 +227,40 @@ def _select_candidates(
                     "absent, ambiguous or incomplete fresh evidence",
                 )
                 continue
+            fresh = matching[0]
+            ruff_rule = canonical_ruff_rule(str(fresh.rule))
+            if (
+                ruff_rule is not None
+                and ambiguous_legacy
+                and _is_valid_column(fresh.column)
+            ):
+                legacy_key = (
+                    str(fresh.repo),
+                    str(fresh.path),
+                    fresh.line,
+                    ruff_rule,
+                    str(fresh.snippet),
+                )
+                legacy_id = ambiguous_legacy.get(legacy_key)
+                if legacy_id is not None and fresh.finding_id == stable_finding_id(
+                    fresh.repo,
+                    fresh.path,
+                    fresh.line,
+                    fresh.rule,
+                    fresh.snippet,
+                    column=fresh.column,
+                ):
+                    reason = (
+                        f"Ruff alias conflict for {fresh.finding_id} "
+                        f"(ambiguous legacy record {legacy_id}); manual resolution required"
+                    )
+                    _append_text(log_file, reason)
+                    if blocked_reasons is not None:
+                        blocked_reasons.append(reason)
+                    continue
             # Retain issue identity/history while using only current detector
             # metadata for classification, confidence and fix applicability.
-            finding = replace(matching[0], finding_id=finding.finding_id)
+            finding = replace(fresh, finding_id=finding.finding_id)
 
         if args.live_github_actions and not is_path_tracked(repo_path, finding.path):
             set_issue_status(
@@ -1934,6 +1982,7 @@ def run_pr_cycle_phase(*args, **kwargs) -> Dict[str, Any]:
         issues_data={"issues": []} if selected_id is not None else _walk_issues_data,
         fresh_findings=queue_fresh_findings,
         detector_outcomes=ctx.detector_outcomes,
+        blocked_reasons=blocked_reasons,
     )
     issues_escalated_max_retries += _escalated
 

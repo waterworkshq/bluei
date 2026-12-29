@@ -618,3 +618,110 @@ class TestBatchRouting:
                         blocked_reasons=[],
                     )
         assert result["created_prs"] >= 1
+
+
+def test_standalone_pr_cycle_skips_ambiguous_ruff_legacy_record(tmp_path):
+    """Standalone --phase pr-cycle must refuse col1 when [L, col1, col18] exist."""
+    import copy
+    import json
+
+    from bluei.engine.commands.context import RunContext
+    from bluei.engine.models import stable_finding_id
+
+    repo = str(tmp_path)
+    msg = "non-crypto random"
+    legacy_id = stable_finding_id(repo, "app.py", 2, "ruff-s311", msg)
+    col1_id = stable_finding_id(repo, "app.py", 2, "ruff-s311", msg, column=1)
+    col18_id = stable_finding_id(repo, "app.py", 2, "ruff-s311", msg, column=18)
+
+    findings_file = tmp_path / "findings.jsonl"
+    findings_file.write_text(
+        "".join(
+            json.dumps({
+                "finding_id": fid,
+                "repo": repo,
+                "path": "app.py",
+                "line": 2,
+                "column": col,
+                "rule": "ruff-s311",
+                "snippet": msg,
+                "confidence": 0.9,
+                "quick_win": True,
+                "safe_to_autofix": True,
+            }) + "\n"
+            for fid, col in [(legacy_id, None), (col1_id, 1), (col18_id, 18)]
+        ),
+        encoding="utf-8",
+    )
+
+    issue = _issue(
+        issue_id="QA-col1",
+        finding_id=col1_id,
+        repo=repo,
+        path="app.py",
+        line=2,
+        rule="ruff-s311",
+        snippet=msg,
+        confidence=0.9,
+    )
+    before_issue = copy.deepcopy(issue)
+    f_col1 = _finding(
+        finding_id=col1_id,
+        repo=repo,
+        path="app.py",
+        line=2,
+        column=1,
+        rule="ruff-s311",
+        snippet=msg,
+        confidence=0.9,
+    )
+    f_col18 = _finding(
+        finding_id=col18_id,
+        repo=repo,
+        path="app.py",
+        line=2,
+        column=18,
+        rule="ruff-s311",
+        snippet=msg,
+        confidence=0.9,
+    )
+
+    def _fake_discover(repo_path, **kwargs):
+        kwargs["outcomes"]["python-linter-ruff"] = {"status": "ran", "count": 2}
+        return [f_col1, f_col18]
+
+    ctx = RunContext(
+        args=_args(run_phase="pr-cycle", discovery_scope="python", no_learning=True),
+        repo_path=tmp_path,
+        state_file=tmp_path / "state.json",
+        findings_file=findings_file,
+        log_file=tmp_path / "run.log",
+        worktree_root=tmp_path / "worktrees",
+        gh_repo_slug="acme/widget",
+        review_state_file=tmp_path / "review_state.json",
+        docs_index_file=tmp_path / "docs.json",
+        lessons_file=tmp_path / "lessons.md",
+        state={},
+        issues_data={"issues": [issue]},
+        run_issue_cycle=False,
+        run_pr_cycle=True,
+        cost_tracker=MagicMock(exceeded_limit=MagicMock(return_value=False)),
+    )
+
+    with (
+        patch("bluei.engine.discovery.discover_findings", side_effect=_fake_discover),
+        patch("bluei.engine.commands.pr_cycle.get_branch", return_value="main"),
+        patch("bluei.engine.commands.pr_cycle.apply_autofix") as mock_autofix,
+    ):
+        result = run_pr_cycle_phase(ctx)
+
+    mock_autofix.assert_not_called()
+    assert issue == before_issue
+    assert result["fix_attempts"] == 0
+    assert any(
+        f"Ruff alias conflict for {col1_id}" in r
+        and f"ambiguous legacy record {legacy_id}" in r
+        and "manual resolution required" in r
+        for r in result["blocked_reasons"]
+    )
+    assert f"Ruff alias conflict for {col1_id}" in (tmp_path / "run.log").read_text()
