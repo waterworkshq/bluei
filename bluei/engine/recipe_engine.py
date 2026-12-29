@@ -128,13 +128,16 @@ class RecipeEngine:
             pattern = recipe.replacement.pattern or ""
             if not pattern:
                 return 0.0
+            file_text = context["file_text"]
+            if not isinstance(file_text, str):
+                return 0.0
             flags = 0
             if recipe.metadata.get("regex_dotall"):
                 flags |= re.DOTALL
             if recipe.metadata.get("regex_multiline"):
                 flags |= re.MULTILINE
             try:
-                if not re.search(pattern, context["file_text"], flags):
+                if not re.search(pattern, file_text, flags):
                     return 0.0
             except re.error:
                 return 0.0

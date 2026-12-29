@@ -83,8 +83,10 @@ def qualify_retained_recipe(
                 return False
             if target.read_bytes() != after.encode() or not detector(target, False):
                 return False
-            results = run_named_checks(checkout, {str(i): c for i, c in enumerate(checks)},
-                                       root / "validation.log", "foundry")
+            results = run_named_checks(
+                checkout, {str(i): c for i, c in enumerate(checks)},
+                root / "validation.log", "foundry", environment_repo=repo_path,
+            )
             if not all(r["available"] and r["rc"] == 0 for r in results.values()):
                 return False
             if target.read_bytes() != after.encode():

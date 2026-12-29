@@ -162,9 +162,13 @@ def run_foundry(
             with trail_lock(state_dir) as trail:
                 # Recheck after authoring and validation: neither can bless a
                 # patch or evidence record that changed while they were running.
-                _, recipe, artifact = bound_artifact(
-                    {"asset_ref": asset_ref, "evidence_snapshot": proof}, retained["repo_id"], state_dir,
-                )
+                try:
+                    _, recipe, artifact = bound_artifact(
+                        {"asset_ref": asset_ref, "evidence_snapshot": proof}, retained["repo_id"], state_dir,
+                    )
+                except (OSError, ValueError, KeyError, TypeError):
+                    summary.rejected += 1
+                    continue
                 previous = latest(trail, asset_ref)
                 if previous:
                     if previous.get("decision") == "pending_approval" and previous.get("evidence_snapshot") == proof:

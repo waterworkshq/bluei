@@ -667,3 +667,32 @@ class TestRefactorQueueListItemsNoneEntry:
         items = queue.list_items(status=QueueStatus.PENDING_REVIEW.value)
         ids = [e.work_id for e in items]
         assert len([i for i in ids if i.startswith("rw-")]) >= 1
+
+
+def test_get_refuses_tampered_stored_work_id(tmp_path):
+    from bluei.engine.refactor_queue import QueueEntry, QueueStatus, RefactorQueue
+
+    rw = RefactorWork(finding_id="test-001")
+    entry = QueueEntry(
+        work_id="rw-abc123",
+        status=QueueStatus.PENDING_REVIEW,
+        finding_id="test-001",
+        rule="xo-max-lines",
+        file_path="src/foo.ts",
+        repo="test-repo",
+        refactor_work=rw,
+        finding_dict={"finding_id": "test-001", "rule": "xo-max-lines"},
+    )
+    queue = RefactorQueue(tmp_path / "queue")
+    queue._write_entry(entry)
+    assert queue.get("rw-abc123") is not None
+
+    target = tmp_path / "queue" / "finding_work" / "rw-abc123.json"
+    data = json.loads(target.read_text(encoding="utf-8"))
+    data["work_id"] = "../escape"
+    target.write_text(json.dumps(data), encoding="utf-8")
+    assert queue.get("rw-abc123") is None
+
+    data["work_id"] = "rw-other"
+    target.write_text(json.dumps(data), encoding="utf-8")
+    assert queue.get("rw-abc123") is None

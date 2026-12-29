@@ -1,5 +1,6 @@
 """Validation and checking infrastructure — gates, smoke tests, fix verification."""
 
+import atexit
 import hashlib
 import logging
 import os
@@ -160,16 +161,32 @@ _MODULE_PROBE_CODE = (
 )
 
 
+_VALIDATOR_CACHE_DIR: Optional[Path] = None
+
+
+def _validator_cache_dir(worktree: Path) -> Path:
+    """One private (0700) temp cache dir per process, outside ``worktree``, removed on exit."""
+    global _VALIDATOR_CACHE_DIR
+    if _VALIDATOR_CACHE_DIR is not None:
+        return _VALIDATOR_CACHE_DIR
+    parent = None
+    if Path(tempfile.gettempdir()).resolve().is_relative_to(Path(worktree).resolve()):
+        root = Path.home() / ".cache"
+        root.mkdir(parents=True, exist_ok=True)
+        parent = str(root)
+    path = Path(tempfile.mkdtemp(prefix="bluei-validator-cache-", dir=parent))
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    _VALIDATOR_CACHE_DIR = path
+    return path
+
+
 def _cache_safe_env(worktree: Path) -> Dict[str, str]:
     """Validator child env keeping bytecode and tool caches out of ``worktree``.
 
     Cache redirection — never blanket-exemption of ignored files — so real
     untracked files still trip ``_phase_unchanged`` and patch retention.
     """
-    root = Path(tempfile.gettempdir())
-    if root.resolve().is_relative_to(Path(worktree).resolve()):
-        root = Path.home() / ".cache"
-    cache_dir = root / "bluei-validator-cache"
+    cache_dir = _validator_cache_dir(worktree)
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONPYCACHEPREFIX"] = str(cache_dir / "pycache")

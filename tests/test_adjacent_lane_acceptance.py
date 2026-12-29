@@ -462,6 +462,80 @@ def test_review_push_boundary_blocks_over_scope(tmp_path):
     assert len(log) == 2  # init + six files
 
 
+def test_review_push_boundary_counts_untracked_in_scope(tmp_path):
+    worktree = _make_git_worktree(tmp_path)
+    engine = _review_engine(_review_repo(tmp_path))
+    (worktree / "app.py").write_text("print('fixed')\n", encoding="utf-8")
+    changed_files = ["app.py"]
+    for index in range(5):
+        name = f"new{index}.py"
+        (worktree / name).write_text(f"x = {index}\n", encoding="utf-8")
+        changed_files.append(name)
+
+    result = engine._apply_commit_push_boundary(
+        worktree,
+        {"pr_number": 1, "branch": "qa/fix-1"},
+        changed_files,
+        allow_review_push=True,
+    )
+    assert result["status"] == "blocked_by_scope"
+    assert result["scope_reason"].startswith("scope-limit-exceeded")
+    log = subprocess.run(
+        ["git", "log", "--oneline"], cwd=str(worktree),
+        capture_output=True, text=True, check=True,
+    ).stdout.strip().splitlines()
+    assert len(log) == 1  # only initial commit; nothing staged/committed
+
+
+def test_pending_push_rejects_extra_dirty_files(tmp_path):
+    worktree = _make_git_worktree(tmp_path)
+    (worktree / "app.py").write_text("print('fixed')\n", encoding="utf-8")
+    (worktree / "extra_dirty.py").write_text("stale = True\n", encoding="utf-8")
+    engine = _review_engine(_review_repo(tmp_path))
+    engine.provider = SimpleNamespace(repo_path=worktree)
+    shell_calls = []
+
+    def fake_shell(command, cwd, timeout_seconds=900):
+        shell_calls.append(command)
+        return {"returncode": 0, "stdout": "", "stderr": "", "timed_out": False}
+
+    engine._run_shell = fake_shell
+    engine._run_validation = lambda cwd: {"ok": True, "results": [], "reason": "completed"}
+    engine._apply_commit_push_boundary = lambda *a, **k: {
+        "status": "pending_operator_confirmation", "allow_review_push": False,
+    }
+
+    result = engine._execute_prepared_remediation(
+        {
+            "status": "retry_prepared",
+            "worktree": {"worktree_path": str(worktree)},
+            "backend_command": "x",
+        },
+        {
+            "attempts_used": 1,
+            "last_action": "retry_pending_push",
+            "execution_result": {"status": "retry_pending_push", "changed_files": ["app.py"]},
+        },
+        dry_run=False,
+        allow_review_push=False,
+        snapshot={"pr_number": 1, "branch": "qa/fix-1"},
+    )
+    assert shell_calls  # diverged set -> fresh backend attempt instead of stale reuse
+    assert result.get("revalidated") is not True
+    assert result["executed"] is True
+
+
+def test_collect_changed_files_handles_rename_and_spaces(tmp_path):
+    worktree = _make_git_worktree(tmp_path)
+    engine = _review_engine(_review_repo(tmp_path))
+    subprocess.run(["git", "mv", "app.py", "renamed.py"], cwd=str(worktree), check=True)
+    (worktree / "sp ace.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(worktree), check=True)
+
+    files = engine._collect_changed_files(worktree)
+    assert set(files) == {"renamed.py", "sp ace.py"}
+
+
 def test_review_backend_head_change_rejected(tmp_path):
     worktree = _make_git_worktree(tmp_path)
     engine = _review_engine(_review_repo(tmp_path))

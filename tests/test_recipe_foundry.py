@@ -199,6 +199,52 @@ class TestProposeRecipe:
         assert proposal.source_bundle_id == "gb-ruff-b904"
 
 
+def test_retained_bound_artifact_error_does_not_abort_loop(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import bluei.tools.foundry.pipeline as pipe
+    from bluei.engine import retained_recipe as rr
+
+    bundle = SimpleNamespace(
+        rule="ruff-b904", asset_ref="pattern:shared-1", id="gb-ev1",
+        before="before-code", after="after-code",
+    )
+    retained = {
+        "shared_asset_ref": "pattern:shared-1", "evidence_id": "ev1",
+        "before": "before-code", "after": "after-code", "rule": "ruff-b904",
+        "local_asset_ref": "pattern:p1", "repo_id": "repo-r",
+    }
+    patterns = [_make_pattern(pattern_id="p1"), _make_pattern(pattern_id="p1")]
+    proposal = SimpleNamespace(
+        detector_passed=True, parsed=SimpleNamespace(id="foundry-ruff-b904"),
+        recipe_yaml="id: foundry-ruff-b904\n", source_pattern_id="p1",
+        source_bundle_id="gb-ev1",
+    )
+    monkeypatch.setattr(pipe, "propose_recipe", lambda *a, **k: proposal)
+    calls = []
+
+    def fake_bound(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise ValueError("stale evidence")
+        return ({"x": 1}, SimpleNamespace(), b"artifact")
+
+    monkeypatch.setattr(rr, "bound_artifact", fake_bound)
+    monkeypatch.setattr(
+        rr, "latest",
+        lambda trail, ref: {"decision": "other", "evidence_snapshot": {}},
+    )
+    state_dir = tmp_path / "ws" / "repos" / "r" / "state"
+    state_dir.mkdir(parents=True)
+    summary = pipe.run_foundry(
+        patterns, [bundle], llm_callback=lambda prompt: "",
+        staged_dir=tmp_path / "staged", config={},
+        approval_records_path=rr.trail_path(state_dir),
+        retained=retained, repo_path=tmp_path, checks=[["true"]],
+    )
+    assert len(calls) == 2
+    assert summary.rejected == 2
+
+
 class TestRunFoundryGateOpen:
     def test_writes_yaml_and_auto_promote(self, tmp_path):
         pattern = _make_pattern()

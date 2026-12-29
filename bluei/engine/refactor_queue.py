@@ -326,6 +326,9 @@ class RefactorQueue:
             return None
         try:
             d = json.loads(path.read_text(encoding="utf-8"))
+            if (not isinstance(d, dict) or not _valid_work_id(d.get("work_id"))
+                    or d.get("work_id") != work_id):
+                return None
             return QueueEntry.from_dict(d)
         except Exception:
             return None

@@ -80,7 +80,8 @@ def test_unavailable_or_failed_producer_never_dispatches(tmp_path, tool):
 
 
 @pytest.mark.parametrize("output", ["crash", "{}", "[null]", "[]", '[{"filePath":"app.js","messages":[]}]',
-                                    '[{"filePath":"app.js"}]', '[{"filePath":"app.js","messages":[null]}]'])
+                                    '[{"filePath":"app.js"}]', '[{"filePath":"app.js","messages":[null]}]',
+                                    '[{"filePath":"app.js","messages":[{"ruleId":null,"fatal":true,"line":1,"message":"Parsing error"}]}]'])
 def test_malformed_zero_or_one_exit_tool_output_is_not_clean_evidence(tmp_path, output):
     repo, ws, env, calls = _case(tmp_path)
     adapter = tmp_path / "tools/xo"

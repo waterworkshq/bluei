@@ -244,19 +244,27 @@ class WorktreeMixin:
         # deletes porcelain v1's leading status column (" M app.py" →
         # "M app.py") and corrupts the path extracted below ("pp.py").
         result = subprocess.run(
-            ["git", "status", "--porcelain"],
+            ["git", "status", "--porcelain", "-z"],
             cwd=str(cwd),
             text=True,
             capture_output=True,
             check=False,
         )
+        # -z emits raw unquoted NUL-separated paths; rename/copy records are
+        # "XY dest\0orig\0". Only dest exists in the worktree.
+        out = result.stdout or ""
+        nul_mode = "\0" in out
+        entries = out.split("\0") if nul_mode else out.splitlines()
         files: List[str] = []
-        for line in (result.stdout or "").splitlines():
-            if not line.strip():
+        i = 0
+        while i < len(entries):
+            entry = entries[i]
+            i += 1
+            if len(entry) < 4:
                 continue
-            # Porcelain v1 is "XY<space>path": slice the two-char status
-            # prefix off the RAW line.
-            files.append(line[3:].strip() if len(line) > 3 else line.strip())
+            files.append(entry[3:])
+            if nul_mode and ("R" in entry[:2] or "C" in entry[:2]):
+                i += 1  # skip orig path token
         return files
 
     def _run_git_result(self, args: List[str], cwd: Path) -> Dict[str, Any]:
@@ -313,7 +321,21 @@ class WorktreeMixin:
         # as the solo lane) — an over-broad remediation is never committed.
         try:
             files_changed, loc_diff = diff_stats(worktree_path)
-        except (OSError, ValueError):
+            # git add commits untracked files too — count them against the cap.
+            untracked = subprocess.run(
+                ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+                cwd=str(worktree_path), capture_output=True, text=True,
+                encoding="utf-8", errors="surrogateescape", timeout=60, check=True,
+            ).stdout
+            for raw_path in untracked.split("\0") if isinstance(untracked, str) else []:
+                if not raw_path:
+                    continue
+                data = (worktree_path / raw_path).read_bytes()
+                if b"\0" in data:
+                    raise ValueError("binary untracked candidate cannot satisfy line-diff bound")
+                files_changed += 1
+                loc_diff += len(data.splitlines())
+        except (OSError, ValueError, subprocess.SubprocessError):
             result["status"] = "blocked_by_scope"
             result["scope_reason"] = "diff-unavailable"
             return result
@@ -583,7 +605,7 @@ class WorktreeMixin:
             current_changed = self._collect_changed_files(worktree_path)
         except Exception:
             return None
-        if set(prior_changed) - set(current_changed):
+        if set(prior_changed) != set(current_changed):
             return None
         if not all((worktree_path / path).exists() for path in prior_changed):
             return None

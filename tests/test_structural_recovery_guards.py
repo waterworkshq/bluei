@@ -57,3 +57,37 @@ def test_interrupted_attempt_ceiling_preserves_item_without_dispatch(tmp_path):
     assert saved.attempts == 2 and saved.approved_by == "human"
     assert saved.status.value == "executing"
     assert "attempt ceiling" in ctx.blocked_reasons[0]
+
+
+def test_invalid_max_queue_items_refuses_before_queue_mutations(tmp_path):
+    ctx, queue, entry, _finding = _context(tmp_path)
+    assert queue.resume_execution(entry.work_id)
+    ctx.args.max_queue_items = 0
+    calls = []
+    rc = run_refactor_cycle_phase(ctx, executor=lambda *args: calls.append(args))
+    assert rc == 2
+    assert ctx.blocked_reasons == ["max-queue-items must be positive"]
+    assert calls == []
+    assert queue.get(entry.work_id).status.value == "executing"
+
+
+def test_refused_queue_completion_not_counted_as_verified(tmp_path, monkeypatch, capsys):
+    ctx, queue, entry, finding = _context(tmp_path)
+    patch = tmp_path / "accepted.patch"
+    patch.write_text("diff --git a/task.py b/task.py\n", encoding="utf-8")
+    issue = {
+        "finding_id": finding.finding_id,
+        "status": "open",
+        "verified_fix_patch": str(patch),
+        "github": {},
+    }
+    monkeypatch.setattr(
+        RefactorQueue, "complete", lambda self, *args, **kwargs: False
+    )
+    rc = run_refactor_cycle_phase(
+        ctx, executor=lambda *args: (None, issue)
+    )
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "verified=0" in out and f"failed=1" in out
+    assert queue.get(entry.work_id).status.value == "executing"

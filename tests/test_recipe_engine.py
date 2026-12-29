@@ -916,6 +916,24 @@ class TestRuffCanonicalMatchAndApplicability:
         only = RecipeEngine([tmp_path])
         assert only.match("only-rule", "python", file_text="") is None
 
+    def test_none_file_text_scores_zero_not_crash(self, tmp_path):
+        _write_recipe(
+            tmp_path / "only.yaml",
+            textwrap.dedent("""\
+                id: only-recipe
+                rule: only-rule
+                language: python
+                replacement:
+                  type: regex_substitute
+                  pattern: TODO
+                  replacement: "DONE"
+            """),
+        )
+        only = RecipeEngine([tmp_path])
+        assert only.match("only-rule", "python", file_text=None) is None
+        # Non-regex fallback recipes are unaffected and lookup must not raise.
+        assert RecipeEngine([builtin_recipe_dir()]).match("ruff-b904", "python", file_text=None) is not None
+
     def test_custom_non_ruff_pattern_applicability(self, tmp_path):
         _write_recipe(
             tmp_path / "custom.yaml",

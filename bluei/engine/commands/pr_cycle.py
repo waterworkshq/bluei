@@ -1,5 +1,6 @@
 """PR cycle phase: queue candidates, apply fixes, create PRs."""
 
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -163,6 +164,7 @@ def _select_candidates(
             for item in issues_data.get("issues", [])
             if item.get("status") not in NON_ACTIONABLE_ISSUE_STATUSES
         ]
+        active_id_counts = Counter(active_ids)
     for issue in issues_data.get("issues", []):
         if issue.get("status") in ("resolved_merged",):
             continue
@@ -202,7 +204,7 @@ def _select_candidates(
                 and len(matching) == 1
                 and responsible_detector_ran(matching[0].rule, detector_outcomes)
             )
-            if not complete or sum(fid in ids for fid in active_ids) != 1:
+            if not complete or sum(active_id_counts.get(fid, 0) for fid in ids) != 1:
                 _append_text(
                     log_file, f"pr-cycle: unqualified queue finding={finding.finding_id}; "
                     "absent, ambiguous or incomplete fresh evidence",

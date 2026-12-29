@@ -270,6 +270,7 @@ def append_findings(path: Path, findings: List[Finding]) -> int:
             ):
                 finding.finding_id = legacy_id
                 continue
+        ruff_identity = None
         ruff_rule = canonical_ruff_rule(str(finding.rule))
         if ruff_rule is not None:
             if ruff_identities is None:
@@ -282,13 +283,16 @@ def append_findings(path: Path, findings: List[Finding]) -> int:
                 str(finding.snippet),
             )
             legacy_id = ruff_identities.get(identity)
+            own_id = stable_finding_id(
+                finding.repo, finding.path, finding.line, finding.rule, finding.snippet
+            )
             # Same adoption contract as Markdown; snippet is verbatim so
             # trailing-whitespace (E501) differences stay unmerged.
-            if legacy_id and finding.finding_id == stable_finding_id(
-                finding.repo, finding.path, finding.line, finding.rule, finding.snippet
-            ):
+            if legacy_id and finding.finding_id == own_id:
                 finding.finding_id = legacy_id
                 continue
+            if finding.finding_id == own_id:
+                ruff_identity = identity
         if finding.finding_id in seen:
             continue
         if finding.discovered_at is None:
@@ -296,6 +300,8 @@ def append_findings(path: Path, findings: List[Finding]) -> int:
         payload = finding.to_dict()
         append_jsonl(path, payload)
         seen.add(finding.finding_id)
+        if ruff_identity is not None:
+            ruff_identities[ruff_identity] = finding.finding_id
         written += 1
     return written
 

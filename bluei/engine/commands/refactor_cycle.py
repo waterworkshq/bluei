@@ -208,6 +208,10 @@ def run_refactor_cycle_phase(
         _append_text(log_file, f"refactor-cycle: dry-run counts={counts}")
         return 0
 
+    max_items = getattr(args, "max_queue_items", None)
+    if max_items is not None and max_items <= 0:
+        return _blocked("max-queue-items must be positive")
+
     # Explicit single-item approval. Approval is granted only when the item
     # exists in this per-source queue, is pending_review, and its FULL
     # evidence identity matches exactly one fresh finding from a detector
@@ -310,10 +314,6 @@ def run_refactor_cycle_phase(
             continue
         planned.append((entry, fresh))
 
-    max_items = getattr(args, "max_queue_items", None)
-    if max_items is not None and max_items <= 0:
-        return _blocked("max-queue-items must be positive")
-
     baseline_results: Dict[str, Dict[str, Any]] = {}
     if planned:
         # Configured baseline via the ordinary helper — same contract as the
@@ -373,8 +373,14 @@ def run_refactor_cycle_phase(
         patch = _accepted_artifact(issue or {})
         pr_number = ((issue or {}).get("github") or {}).get("pr_number")
         if issue is not None and (patch or pr_number):
-            queue.complete(entry.work_id, patch)
-            verified += 1
+            if queue.complete(entry.work_id, patch):
+                verified += 1
+            else:
+                failed.append(entry.work_id)
+                _append_text(
+                    log_file,
+                    f"refactor-cycle: completion refused work_id={entry.work_id}",
+                )
         else:
             queue.fail(
                 entry.work_id,

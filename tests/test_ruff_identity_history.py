@@ -157,6 +157,17 @@ def test_intra_batch_duplicate_appended_once(tmp_path):
     assert append_findings(findings_file, [_current_finding(3)]) == 0
 
 
+def test_intra_batch_case_variant_appended_once(tmp_path):
+    from dataclasses import replace
+
+    findings_file = tmp_path / "findings.jsonl"
+    upper = replace(_current_finding(3), rule="ruff-B904",
+                    finding_id=_legacy_id(3, "ruff-B904"))
+    lower = _current_finding(3)
+    assert append_findings(findings_file, [upper, lower]) == 1
+    assert len(findings_file.read_text(encoding="utf-8").splitlines()) == 1
+
+
 def test_trailing_whitespace_snippet_difference_does_not_merge(tmp_path):
     findings_file = tmp_path / "findings.jsonl"
     _write_jsonl(findings_file, [_legacy_record(3)])  # snippet without tail ws
