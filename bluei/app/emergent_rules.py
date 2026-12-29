@@ -844,16 +844,17 @@ def _negative_corpus_rate(rule: EmergentRule) -> float | None:
     examples = list(dict.fromkeys(s for s in rule.negative_examples if isinstance(s, str) and s.strip()))
     pattern = rule.detection_pattern
     if pattern.detection_type == DetectionType.STRUCTURAL:
-        if not examples:
+        # Mirror the shadow scanner's own preconditions (python + ast blob):
+        # a matcher that cannot evaluate yields no evidence, never a clean 0.0.
+        if not examples or rule.language != "python" or not pattern.ast_pattern:
             return None
-        if rule.language == "python":
-            for example in examples:
-                try:
-                    ast.parse(example)
-                except (SyntaxError, ValueError, RecursionError):
-                    # Unparseable negatives cannot be scored; return no
-                    # evidence rather than understating the risk.
-                    return None
+        for example in examples:
+            try:
+                ast.parse(example)
+            except (SyntaxError, ValueError, RecursionError):
+                # Unparseable negatives cannot be scored; return no evidence
+                # rather than understating the risk.
+                return None
         return _measure_structural_fps(replace(rule, negative_examples=examples)) / len(examples)
     if not examples or not pattern.search_pattern.strip():
         return None

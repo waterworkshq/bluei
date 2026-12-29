@@ -2,6 +2,7 @@ import ast
 import importlib.util
 import json
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -1364,6 +1365,15 @@ class TestNegativeCorpusRateStructural:
         reloaded = store.load()[0]
         assert reloaded.status == EmergentRuleStatus.ACTIVE
         assert reloaded.false_positive_rate == 0.0
+
+    def test_structural_rule_the_matcher_cannot_evaluate_yields_no_evidence(self):
+        """Mirror the shadow scanner's preconditions: without an ast blob, or for
+        a non-python rule, the negative rate is absent — never a clean 0.0."""
+        rule = self._structural_rule(negative_examples=['return "ok"'])
+        assert _negative_corpus_rate(
+            replace(rule, detection_pattern=replace(rule.detection_pattern, ast_pattern=""))
+        ) is None
+        assert _negative_corpus_rate(replace(rule, language="javascript")) is None
 
     def test_structural_matching_negatives_produce_expected_rate(self, tmp_path):
         store = EmergentRuleStore(tmp_path / "rules.json")
