@@ -17,7 +17,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Ruff finding identity now includes the 1-based diagnostic `column` in both the native producer (`bluei/engine/linters.py`) and the Python plugin (`plugins/python/plugin.py`), so multiple diagnostics with the same rule and message on the same line (such as two `S311` calls or multiple `E702` semicolons) remain distinct findings. `Finding.column` defaults to `None`; `stable_finding_id` excludes `column` when absent, zero, or not a positive int so non-Ruff plugin IDs stay unchanged. Cross-producer dedupe (`_ruff_dedupe_key`) includes `column` so matching positions still merge onto the native finding. Legacy columnless `findings.jsonl` records adopt only when a single position matches the `(repo, path, line, canonical_ruff_rule, snippet)` key; when multiple columns share a legacy record, adoption fails closed, both new IDs persist separately, and discovery surfaces a `Ruff alias conflict` outcome for manual resolution. Standalone `--phase pr-cycle` now applies the same ambiguous-legacy guard as discovery, skipping affected issues without mutating them and appending the conflict reason to `blocked_reasons`. Non-integer Ruff column values are now skipped instead of being coerced (preventing truncation and `OverflowError` on `Infinity`), and positive finding columns are persisted on issue records and restored by `finding_from_issue_record`.
 
-- 7705 → **7787 tests** (+82; 9 skipped).
+- The validator cache directory's last-resort fallback now fails closed instead of landing inside the checked worktree when `TMPDIR` points there and the other candidates fail. If the plain temporary directory resolves inside the worktree it is removed and the checks are recorded as unavailable evidence (`unavailable_reason=validator-cache-unavailable`) rather than executing with caches redirected into the candidate, so a repair cannot qualify with caches inside the worktree. The normal temporary-directory, home-cache, worktree-parent candidate order and cache reuse are unchanged.
+
+- 7705 → **COUNT tests** (+N; 9 skipped).
 
 ---
 
