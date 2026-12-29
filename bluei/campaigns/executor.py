@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 _logger = logging.getLogger(__name__)
 
+from .recovery import CampaignRecoveryError, reconcile_campaign
 from .types import CampaignStatus, PhaseStatus, LearningObjective, ObjectiveTarget
 from .state import CampaignStateManager
 from bluei.engine import repair_acceptance
@@ -233,6 +234,7 @@ class CampaignExecutor:
             Dict with campaign_id, status, phases_walked, and finding counts.
 
         Raises:
+            CampaignRecoveryError: If startup reconciliation detects inconsistencies.
             ValueError: If the campaign is aborted or worktree is dirty.
             RuntimeError: If another run is already in progress (lock conflict).
         """
@@ -246,6 +248,9 @@ class CampaignExecutor:
         with ExitStack() as cleanup:
             cleanup.callback(self._release_lock, lock_fd, lock_path)
             campaign = self.campaign_store.load(campaign_id)
+            report = reconcile_campaign(self.campaign_store, campaign_id)
+            if report.has_inconsistencies:
+                raise CampaignRecoveryError(report)
             if campaign.status == CampaignStatus.aborted:
                 raise ValueError("campaign is aborted")
             cwd = Path(worktree_path or ".")
