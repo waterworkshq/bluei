@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from bluei.engine.constants import DETECTOR_CATALOG
-from bluei.engine.models import Finding
+from bluei.engine.models import Finding, normalize_column
 
 # Call-time resolution of gh-internal helpers through the facade.  See
 # bluei.engine.gh._core for the same pattern and its rationale.
@@ -112,7 +112,8 @@ def finding_from_issue_record(issue: Dict[str, Any]) -> Optional[Finding]:
 
     Args:
         issue: Dict with keys ``finding_id``, ``path``, ``rule``, ``snippet``,
-            ``repo``, ``line``, ``confidence``, ``quick_win``, ``safe_to_autofix``.
+            ``repo``, ``line``, ``confidence``, ``quick_win``, ``safe_to_autofix``,
+            and optional ``column``.
 
     Returns:
         Populated :class:`Finding`, or ``None`` if required fields are missing.
@@ -142,6 +143,7 @@ def finding_from_issue_record(issue: Dict[str, Any]) -> Optional[Finding]:
         (entry for entry in DETECTOR_CATALOG if entry.get("rule") == rule), {}
     )
     inferred_autofix = bool(rule_meta.get("autofix", False))
+    column = normalize_column(issue.get("column"))
     return Finding(
         finding_id=finding_id,
         repo=repo,
@@ -152,6 +154,7 @@ def finding_from_issue_record(issue: Dict[str, Any]) -> Optional[Finding]:
         confidence=confidence,
         quick_win=bool(issue.get("quick_win", confidence >= 0.9)),
         safe_to_autofix=bool(issue.get("safe_to_autofix", inferred_autofix)),
+        column=column,
     )
 
 

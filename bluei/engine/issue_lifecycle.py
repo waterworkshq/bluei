@@ -16,6 +16,7 @@ from bluei.engine.models import (
     IssueStatus,
     NEEDS_HUMAN_STATUSES,
     is_needs_human_status,
+    normalize_column,
     now_iso,
 )
 
@@ -249,6 +250,9 @@ def create_issues_for_findings(
             "source": "bluei_engine_v2",
             "history": [{"at": now_iso(), "event": "open"}],
         }
+        column = normalize_column(finding.column)
+        if column is not None:
+            issue["column"] = column
         created.append(issue)
 
     issues_data["issues"].extend(created)
@@ -294,6 +298,9 @@ def ensure_issue_for_finding(
         "source": "bluei_engine_v2",
         "history": [{"at": now_iso(), "event": "open"}],
     }
+    column = normalize_column(finding.column)
+    if column is not None:
+        issue["column"] = column
     issues_data["issues"].append(issue)
     return issue
 
