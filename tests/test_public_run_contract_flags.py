@@ -74,6 +74,22 @@ def test_deterministic_only_flag_forwarded_to_engine_args(tmp_path):
     assert "--claude-cmd-template" not in args
 
 
+def test_deterministic_only_runner_argv_parses_in_engine(tmp_path, monkeypatch):
+    import sys
+
+    from bluei.engine.commands.parse_args import parse_args
+
+    runner, repo = _runner(tmp_path)
+    args = runner._build_cli_args(
+        repo,
+        RunOptions(dry_run=False, fix_engine="deterministic", deterministic_only=True),
+    )
+    monkeypatch.setattr(sys, "argv", ["bluei", *args[2:]])
+    parsed = parse_args()
+    assert parsed.deterministic_only is True
+    assert parsed.fix_engine == "deterministic"
+
+
 def test_deterministic_only_absent_by_default(tmp_path):
     runner, repo = _runner(tmp_path)
     args = runner._build_cli_args(repo, RunOptions(dry_run=False))

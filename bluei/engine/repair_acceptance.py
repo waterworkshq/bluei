@@ -42,7 +42,8 @@ def prepare_baseline(*, worktree_path, source_repo, checks, repo_baseline_result
 def validate_candidate(*, worktree_path, source_repo, candidate_base, findings,
                        checks, baseline_results, allow_unchanged_baseline_failures,
                        max_files_changed, max_loc_diff, log_file,
-                       docs_index_file=None, discovery_scope="repository"):
+                       docs_index_file=None, discovery_scope="repository",
+                       diff_base=None):
     result = {"passed": False, "qualified": False, "message": "",
               "files_changed": 0, "loc_diff": 0}
     if not findings or not candidate_base:
@@ -56,7 +57,7 @@ def validate_candidate(*, worktree_path, source_repo, candidate_base, findings,
         if current_head != candidate_base:
             result["message"] = "candidate-changed-head"
             return result
-        files_changed, loc_diff = diff_stats(worktree_path)
+        files_changed, loc_diff = diff_stats(worktree_path, base=diff_base or "HEAD")
     except (OSError, ValueError, subprocess.SubprocessError):
         result["message"] = "candidate-diff-unavailable"
         return result

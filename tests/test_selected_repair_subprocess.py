@@ -46,7 +46,7 @@ def test_selected_public_repair_is_bounded(tmp_path, backend_name, backend_exit,
     fixed_source = "def answer():\n    return 42\n"
     if rule == "lock-self-reentry":
         source = (
-            "import threading\n\nclass Monitor:\n"
+            "import threading\n\n\nclass Monitor:\n"
             "    def __init__(self):\n        self.guard = threading.Lock()\n"
             "    def dashboard(self):\n        with self.guard:\n            return self.snapshot()\n"
             "    def snapshot(self):\n        with self.guard:\n            return 42\n"

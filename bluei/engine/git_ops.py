@@ -1,6 +1,9 @@
 """Git operations for the fix lifecycle — commit, push, diff stats."""
 
 import logging
+import os
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -90,18 +93,42 @@ def git_push_branch(
     return True
 
 
-def diff_stats(repo_path: Path) -> Tuple[int, int]:
+def worktree_tree(repo_path: Path) -> str:
+    """Snapshot tracked worktree content as a git tree without touching the real index."""
+    with tempfile.TemporaryDirectory(prefix="bluei-tree-index-") as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
+        tree = ""
+        for argv in (
+            ["git", "read-tree", "HEAD"],
+            ["git", "add", "-u"],
+            ["git", "write-tree"],
+        ):
+            proc = subprocess.run(
+                argv, cwd=str(repo_path), env=env, capture_output=True, text=True, timeout=60
+            )
+            if proc.returncode != 0:
+                raise ValueError(f"git tree snapshot failed: {proc.stderr.strip()}")
+            tree = proc.stdout.strip()
+    if not tree:
+        raise ValueError("git tree snapshot empty")
+    return tree
+
+
+def diff_stats(repo_path: Path, base: str = "HEAD") -> Tuple[int, int]:
     """Return (files_changed, total_loc_diff) from staged and unstaged changes.
 
     Args:
         repo_path: Path to the git repository.
+        base: Git tree-ish to diff against (defaults to ``HEAD``).
 
     Returns:
         Tuple of (files_changed, lines_added_plus_deleted).
 
     Raises ValueError when Git cannot inspect the candidate.
     """
-    rc, out = run_capture(["git", "diff", "--numstat", "HEAD"], cwd=repo_path)
+    if not base or base.startswith("-"):
+        raise ValueError("invalid diff base")
+    rc, out = run_capture(["git", "diff", "--numstat", base], cwd=repo_path)
     if rc != 0:
         raise ValueError("candidate diff could not be inspected")
     files_changed = 0

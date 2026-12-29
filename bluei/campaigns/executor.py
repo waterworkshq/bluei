@@ -24,6 +24,7 @@ from .state import CampaignStateManager
 from bluei.engine import repair_acceptance
 from bluei.engine.jsonl import append_jsonl, read_jsonl
 from bluei.engine.models import Finding, now_iso
+from bluei.engine.git_ops import worktree_tree
 from bluei.engine.lifecycle import apply_autofix
 from bluei.engine.pattern_store import FixPatternStore
 from bluei.engine.dry_replay import run_dry_replay
@@ -454,6 +455,14 @@ class CampaignExecutor:
 
                         # A03: stable-HEAD identity for the fix candidate.
                         candidate_base = self._current_head(cwd)
+                        try:
+                            # Per-fix scope caps measure this finding's incremental diff,
+                            # not earlier findings' uncommitted edits in the same phase.
+                            scope_base = worktree_tree(cwd)
+                        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                            return pause_finding(
+                                finding_id, {"error": f"scope-base-unavailable: {exc}"}, "candidate_rejected"
+                            )
                         fix_result = self._apply_finding(
                             campaign=campaign,
                             phase=phase,
@@ -487,6 +496,7 @@ class CampaignExecutor:
                                 allow_unchanged_baseline_failures=True,
                                 max_files_changed=self.max_files_changed,
                                 max_loc_diff=self.max_loc_diff,
+                                diff_base=scope_base,
                                 log_file=validation_log,
                             )
                         except (KeyError, TypeError, ValueError) as exc:

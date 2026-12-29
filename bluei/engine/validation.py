@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -159,6 +160,27 @@ _MODULE_PROBE_CODE = (
 )
 
 
+def _cache_safe_env(worktree: Path) -> Dict[str, str]:
+    """Validator child env keeping bytecode and tool caches out of ``worktree``.
+
+    Cache redirection — never blanket-exemption of ignored files — so real
+    untracked files still trip ``_phase_unchanged`` and patch retention.
+    """
+    root = Path(tempfile.gettempdir())
+    if root.resolve().is_relative_to(Path(worktree).resolve()):
+        root = Path.home() / ".cache"
+    cache_dir = root / "bluei-validator-cache"
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONPYCACHEPREFIX"] = str(cache_dir / "pycache")
+    env["RUFF_CACHE_DIR"] = str(cache_dir / "ruff")
+    env["MYPY_CACHE_DIR"] = str(cache_dir / "mypy")
+    pytest_opts = env.get("PYTEST_ADDOPTS", "").strip()
+    if "-p no:cacheprovider" not in pytest_opts:
+        env["PYTEST_ADDOPTS"] = f"{pytest_opts} -p no:cacheprovider".strip()
+    return env
+
+
 def _module_unresolvable(exe: str, flags: List[str], module: str, cwd: Path) -> bool:
     """True when ``-m module`` fails a same-interpreter find_spec probe.
 
@@ -170,7 +192,7 @@ def _module_unresolvable(exe: str, flags: List[str], module: str, cwd: Path) -> 
     """
     try:
         rc, _ = run_capture(
-            [exe, *flags, "-c", _MODULE_PROBE_CODE, module], cwd=cwd
+            [exe, *flags, "-c", _MODULE_PROBE_CODE, module], cwd=cwd, env=_cache_safe_env(cwd)
         )
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return True
@@ -349,13 +371,14 @@ def run_named_checks(
         launch prerequisites met and the process executed, not check quality.
     """
     results: Dict[str, Dict[str, Any]] = {}
+    env = _cache_safe_env(repo_path)
     for name, cmd in checks.items():
         reason = _invocation_unavailable_reason(cmd, repo_path, environment_repo)
         rc: Optional[int] = None
         out = ""
         if reason is None:
             try:
-                rc, out = run_capture(cmd, cwd=repo_path)
+                rc, out = run_capture(cmd, cwd=repo_path, env=env)
             except subprocess.TimeoutExpired:
                 reason = "timeout"
             except (FileNotFoundError, NotADirectoryError):
@@ -783,6 +806,7 @@ def run_smoke_test(repo_path: Path, log_file: Path) -> Dict[str, Any]:
                     ruff_path,
                     "check",
                     str(target),
+                    "--no-cache",
                     "--select=B,E,W,F,S,C4",
                     "--output-format=concise",
                 ],

@@ -236,9 +236,9 @@ class TestUnavailableEvidence:
     def test_timeout_is_unavailable(self, tmp_path, monkeypatch):
         real_run_capture = validation.run_capture
 
-        def fast_capture(cmd, cwd, timeout=1):
+        def fast_capture(cmd, cwd, timeout=1, env=None):
             # Real subprocess, real TimeoutExpired — only the budget shrinks.
-            return real_run_capture(cmd, cwd=cwd, timeout=1)
+            return real_run_capture(cmd, cwd=cwd, timeout=1, env=env)
 
         monkeypatch.setattr(validation, "run_capture", fast_capture)
         result = run_named_checks(

@@ -14,6 +14,7 @@ Subcommands:
 
 from __future__ import annotations
 
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -461,7 +462,9 @@ def _decide_retained_recipe(verb, asset_ref, repo, state_dir, token):
         with trail_lock(state_dir) as trail:
             entry = latest(trail, asset_ref)
             proof, recipe, data = bound_artifact(entry, config.id, state_dir)
-            if token != proof["proposal_id"] or digest(config.baseline_checks) != proof["checks_sha256"]:
+            if not secrets.compare_digest(token, proof["proposal_id"]) or not secrets.compare_digest(
+                digest(config.baseline_checks), proof["checks_sha256"]
+            ):
                 raise ValueError("proposal or configured checks changed")
             path = stage_path(state_dir, recipe)
             native = entry.get("native_state_after")

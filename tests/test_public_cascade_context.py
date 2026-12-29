@@ -12,7 +12,7 @@ from tests.test_ordinary_repair_loop import (
 
 
 SOURCE = "def answer():\n    return missing_value\n"
-CHECK = "from answer import answer\nassert answer() == 42\n"
+CHECK = "from answer import answer\n\nassert answer() == 42\n"
 
 
 def test_ordinary_public_cascade_uses_configured_opencode_candidate(tmp_path):

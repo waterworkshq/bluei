@@ -38,6 +38,8 @@ engine logs are retained under the tmp workspace as proof.
 import ast
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -181,6 +183,15 @@ def _env(ws: Path):
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env.setdefault("GIT_CONFIG_GLOBAL", "/dev/null")
     return env
+
+
+def _node_and_eslint() -> tuple[str, str]:
+    """Resolve real ``node`` and ``eslint`` entrypoints for JS test adapters."""
+    node = shutil.which("node")
+    assert node, "node is required for JavaScript cascade controls"
+    eslint = shutil.which("eslint")
+    eslint_js = str(Path(eslint).resolve()) if eslint else "/trusted-eslint/bin/eslint.js"
+    return node, eslint_js
 
 
 def _bluei(env, ws: Path, label: str, *args: str, timeout=RUN_TIMEOUT):

@@ -43,6 +43,9 @@ def test_discover_typescript_type_findings_detects_untyped_import(
     monkeypatch.setattr(
         linters, "run_capture", lambda *args, **kwargs: (2, compiler_output)
     )
+    monkeypatch.setattr(
+        linters, "_resolve_repository_tool", lambda *args, **kwargs: "/usr/bin/tsc"
+    )
 
     findings = linters.discover_typescript_type_findings(tmp_path, tmp_path / "run.log")
 

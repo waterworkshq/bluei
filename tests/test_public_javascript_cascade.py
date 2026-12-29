@@ -7,11 +7,12 @@ model. This is public cascade composition, not native XO or model efficacy.
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
 
-from tests.test_ordinary_repair_loop import _bluei, _env, _git, _issues, _make_corpus, _register, _state
+from tests.test_ordinary_repair_loop import _bluei, _env, _git, _issues, _make_corpus, _node_and_eslint, _register, _state
 
 
 BEFORE = 'const answer = 42;\nconsole.warn(answer);\n'
@@ -23,17 +24,18 @@ def test_real_javascript_diagnostic_public_cascade_context(tmp_path):
         "package.json": '{"name":"qualification-fixture","private":true,"scripts":{"check":"node --check app.js"}}',
         "app.js": BEFORE,
     })
+    node, eslint_js = _node_and_eslint()
     ws = tmp_path / "workspace"
     ws.mkdir()
-    config_dir = _register(ws, "javascript-lib", repo, [["/tools/node", "--check", "app.js"]])
+    config_dir = _register(ws, "javascript-lib", repo, [[node, "--check", "app.js"]])
     tools = tmp_path / "tools"
     tools.mkdir()
     eslint_config = tools / "eslint.config.mjs"
     eslint_config.write_text('export default [{files:["**/*.js"], rules:{"no-console":"error"}}];\n')
     adapter = tools / "xo"
     adapter.write_text(
-        "#!/bin/sh\nexec /tools/node /trusted-eslint/bin/eslint.js --no-config-lookup "
-        f"--config {eslint_config} --format json .\n"
+        f"#!/bin/sh\nexec {shlex.quote(node)} {shlex.quote(eslint_js)} --no-config-lookup "
+        f"--config {shlex.quote(str(eslint_config))} --format json .\n"
     )
     adapter.chmod(0o755)
     backend = tools / "opencode"
@@ -81,7 +83,7 @@ def test_real_javascript_diagnostic_public_cascade_context(tmp_path):
     assert "Baseline check 1: pre-fix: passed" in prompt
     assert "max_files_changed: `5`" in prompt and "max_loc_diff: `200`" in prompt
     assert "private configured commands" in prompt
-    assert "/tools/node" not in prompt and "--check" not in prompt
+    assert node not in prompt and "--check" not in prompt
     blocked = [item for item in _issues(ws, "javascript-lib") if item["rule"] == "er-eslint-no-console"]
     assert len(blocked) == 1 and "verified_fix_patch" not in blocked[0]
     issues = [item for item in _issues(ws, "javascript-lib") if item["rule"] == "no-console"]
@@ -97,10 +99,10 @@ def test_real_javascript_diagnostic_public_cascade_context(tmp_path):
     assert detector_after.returncode == 0, detector_after.stderr
     clean_records = json.loads(detector_after.stdout)
     assert len(clean_records) == 1 and clean_records[0]["messages"] == []
-    behavior_before = subprocess.run(["/tools/node", "-e", "console.warn = () => {};\n" + BEFORE
+    behavior_before = subprocess.run([node, "-e", "console.warn = () => {};\n" + BEFORE
                                       + "\nif (answer !== 42) throw new Error('answer changed');"], capture_output=True)
     assert behavior_before.returncode == 0
-    behavior = subprocess.run(["/tools/node", "app.js"], cwd=independent, capture_output=True)
+    behavior = subprocess.run([node, "app.js"], cwd=independent, capture_output=True)
     assert behavior.returncode == 0
     assert (repo / "app.js").read_text() == BEFORE
     ledger = [json.loads(line) for line in (state / "cascade_resolutions.jsonl").read_text().splitlines()]

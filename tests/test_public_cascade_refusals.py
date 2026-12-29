@@ -2,12 +2,13 @@
 
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 
 import pytest
 
-from tests.test_ordinary_repair_loop import _bluei, _env, _issues, _make_corpus, _register, _state
+from tests.test_ordinary_repair_loop import _bluei, _env, _issues, _make_corpus, _node_and_eslint, _register, _state
 
 
 SOURCE = 'const answer = 42;\nconsole.warn(answer);\n'
@@ -19,17 +20,18 @@ def _case(tmp_path, *, checks=None, body="", tool="valid", extra_source=""):
         "package.json": '{"name":"refusal","private":true,"scripts":{"check":"node --check app.js"}}',
         "app.js": SOURCE, **({"other.py": extra_source} if extra_source else {}),
     })
+    node, eslint_js = _node_and_eslint()
     ws = tmp_path / "workspace"
     ws.mkdir()
-    config_dir = _register(ws, "refusal", repo, checks if checks is not None else [["/tools/node", "--check", "app.js"]])
+    config_dir = _register(ws, "refusal", repo, checks if checks is not None else [[node, "--check", "app.js"]])
     tools = tmp_path / "tools"
     tools.mkdir()
     config = tools / "eslint.config.mjs"
     config.write_text('export default [{files:["**/*.js"], rules:{"no-console":"error"}}];\n')
     adapter = tools / "xo"
     adapter.write_text(
-        "#!/bin/sh\nexec /tools/node /trusted-eslint/bin/eslint.js --no-config-lookup "
-        f"--config {config} --format json .\n" if tool == "valid" else "#!/bin/sh\nexit 2\n"
+        f"#!/bin/sh\nexec {shlex.quote(node)} {shlex.quote(eslint_js)} --no-config-lookup "
+        f"--config {shlex.quote(str(config))} --format json .\n" if tool == "valid" else "#!/bin/sh\nexit 2\n"
     )
     adapter.chmod(0o755 if tool != "missing" else 0o644)
     backend = tools / "opencode"

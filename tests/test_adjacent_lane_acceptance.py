@@ -14,6 +14,7 @@ disposition belongs to the parent.
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -733,3 +734,150 @@ def test_registered_lower_cap_propagates_and_gates(tmp_path, make_finding):
     assert result["findings_fixed"] == 0
     assert (worktree / "app.py").read_text() == "print('broken')\n"
     assert (worktree / "second.py").read_text() == "y = 1\n"
+
+
+def _pytest_cache_campaign(tmp_path, make_finding, monkeypatch, fix_runner):
+    from bluei.engine import repair_acceptance
+
+    worktree = _make_git_worktree(tmp_path)
+    (worktree / ".gitignore").write_text(".pytest_cache/\n__pycache__/\n", encoding="utf-8")
+    (worktree / "test_ok.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    _commit_all(worktree, message="add passing pytest and gitignore")
+
+    monkeypatch.setattr(
+        repair_acceptance,
+        "verify_fix_closed",
+        lambda *args, **kwargs: SimpleNamespace(is_closed=True),
+        raising=True,
+    )
+    store = CampaignStateManager(tmp_path / "campaigns")
+    store.save(_campaign_with_one_finding(make_finding(path="app.py").to_dict()))
+    result = CampaignExecutor(
+        store,
+        fix_runner=fix_runner,
+        baseline_checks={"baseline-0": [sys.executable, "-m", "pytest", "-q"]},
+    ).run(
+        "camp-test-00000001-abcdef12",
+        dry_run=False,
+        worktree_path=worktree,
+        require_clean_worktree=True,
+    )
+    return worktree, store, result
+
+
+def test_pytest_cache_does_not_pause_pre_baseline(tmp_path, make_finding, monkeypatch):
+    def fix_runner(**kwargs):
+        Path(kwargs["worktree_path"], "app.py").write_text("print('fixed')\n", encoding="utf-8")
+        return {"status": "success", "method": "fix_runner"}
+
+    worktree, _store, result = _pytest_cache_campaign(
+        tmp_path, make_finding, monkeypatch, fix_runner
+    )
+    assert result["status"] == CampaignStatus.completed
+    assert result["findings_fixed"] == 1
+    assert not (worktree / ".pytest_cache").exists()
+    assert not (worktree / "__pycache__").exists()
+
+
+def test_pytest_cache_does_not_block_patch_retention(tmp_path, make_finding, monkeypatch):
+    def fix_runner(**kwargs):
+        Path(kwargs["worktree_path"], "app.py").write_text("print('fixed')\n", encoding="utf-8")
+        return {"status": "success", "method": "fix_runner"}
+
+    _worktree, store, result = _pytest_cache_campaign(
+        tmp_path, make_finding, monkeypatch, fix_runner
+    )
+    assert result["status"] == CampaignStatus.completed
+    patches = list(
+        (tmp_path / "campaigns" / "camp-test-00000001-abcdef12" / "patches").glob(
+            "campaign-fix-*.patch"
+        )
+    )
+    assert len(patches) == 1
+    patch_text = patches[0].read_text(encoding="utf-8")
+    assert "print('fixed')" in patch_text and ".pytest_cache" not in patch_text
+    assert store.load("camp-test-00000001-abcdef12").findings_fixed == 1
+
+
+def test_untracked_module_still_pauses_with_pytest_cache_guard(
+    tmp_path, make_finding, monkeypatch
+):
+    def fix_runner(**kwargs):
+        cwd = Path(kwargs["worktree_path"])
+        (cwd / "app.py").write_text("print('fixed')\n", encoding="utf-8")
+        (cwd / "new_module.py").write_text("answer = 42\n", encoding="utf-8")
+        return {"status": "success", "method": "fix_runner"}
+
+    worktree, _store, result = _pytest_cache_campaign(
+        tmp_path, make_finding, monkeypatch, fix_runner
+    )
+    assert result["status"] == CampaignStatus.paused
+    assert result["findings_fixed"] == 0
+    assert (worktree / "app.py").read_text(encoding="utf-8") == "print('broken')\n"
+    assert not (worktree / "new_module.py").exists()
+    assert not list(
+        (tmp_path / "campaigns" / "camp-test-00000001-abcdef12" / "patches").glob("*.patch")
+    )
+
+
+def test_per_finding_scope_caps_measure_incremental_diff(
+    tmp_path, make_finding, monkeypatch
+):
+    from bluei.engine import repair_acceptance
+
+    worktree = _make_git_worktree(tmp_path)
+    monkeypatch.setattr(
+        repair_acceptance,
+        "verify_fix_closed",
+        lambda *args, **kwargs: SimpleNamespace(is_closed=True),
+        raising=True,
+    )
+    campaign = Campaign(
+        campaign_id="camp-test-00000001-abcdef12",
+        repo="r",
+        title="t",
+        description="d",
+        strategy="rule_based",
+        target_rules=[],
+        target_paths=[],
+        target_findings=["f1", "f2"],
+        finding_snapshots={
+            "f1": make_finding(path="app.py", finding_id="f1").to_dict(),
+            "f2": make_finding(path="extra.py", finding_id="f2").to_dict(),
+        },
+        phases=[
+            CampaignPhase(
+                phase_id="phase-0", index=0, title="t", finding_ids=["f1", "f2"]
+            )
+        ],
+        dependency_graph={},
+    )
+    store = CampaignStateManager(tmp_path / "campaigns")
+    store.save(campaign)
+
+    targets = {"f1": "app.py", "f2": "extra.py"}
+
+    def fix_runner(**kwargs):
+        rel = targets[kwargs["finding_id"]]
+        cwd = Path(kwargs["worktree_path"])
+        (cwd / rel).write_text(f"fixed {rel}\n", encoding="utf-8")
+        return {"status": "success", "method": "fix_runner"}
+
+    # Each finding edits one file; the per-fix cap is 1 file. Cumulative phase
+    # measurement would wrongly reject finding 2 (and roll back finding 1).
+    result = CampaignExecutor(
+        store,
+        fix_runner=fix_runner,
+        baseline_checks={"baseline-0": PASSING_CHECK},
+        max_files_changed=1,
+        max_loc_diff=50,
+    ).run(
+        "camp-test-00000001-abcdef12",
+        dry_run=False,
+        worktree_path=worktree,
+        require_clean_worktree=True,
+    )
+    assert result["status"] == CampaignStatus.completed
+    assert result["findings_fixed"] == 2
+    assert (worktree / "app.py").read_text(encoding="utf-8") == "fixed app.py\n"
+    assert (worktree / "extra.py").read_text(encoding="utf-8") == "fixed extra.py\n"

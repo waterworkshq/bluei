@@ -288,6 +288,14 @@ class TestDiscoverXoLinterFindings:
 
 
 class TestDiscoverTypescriptTypeFindings:
+    @pytest.fixture(autouse=True)
+    def _tsc_available(self, monkeypatch):
+        # Tests in this class mock run_capture; host tsc installation is not under test.
+        monkeypatch.setattr(
+            "bluei.engine.linters._resolve_repository_tool",
+            lambda repo_path, name: "/usr/bin/tsc" if name == "tsc" else None,
+        )
+
     @pytest.mark.parametrize(
         "err,rule",
         [

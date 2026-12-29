@@ -266,6 +266,7 @@ def apply_claude_fix(req: ClaudeFixRequest) -> Tuple[int, str, str]:
         res = subprocess.run(
             ["bash", "-l", "-c", command],
             cwd=str(req.worktree_path),
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,

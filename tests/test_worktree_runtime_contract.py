@@ -174,11 +174,13 @@ def test_declared_module_probe_pins_runtime_identity_and_import_origin(
     assert not (worktree / ".venv").exists()  # no environment hydration
 
 
-def test_pth_shadowed_import_origin_fails_declared_origin_gate(tmp_path):
+def test_pth_shadowed_import_origin_fails_declared_origin_gate(tmp_path, monkeypatch):
     """A ``.pth`` preloading the source module shadows the worktree import.
     The declared origin gate executes (available), returns 1 with the source
     path as ORIGIN, and the validation gate stays unqualified — availability
     alone never proves import provenance, and there is no passing companion."""
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setenv("PYTHONNOUSERSITE", "1")
     source = tmp_path / "source"
     source.mkdir()
     worktree = tmp_path / "worktree"

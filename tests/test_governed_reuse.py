@@ -130,6 +130,14 @@ def test_ordinary_repair_records_exact_retained_evidence(tmp_path):
     assert learn("wrong-ref", "approve", "recipe:wrong", "--proposal", token).returncode != 0
     staged = _state(ws, name) / "recipes" / "staged" / "governed-parser-b904.yaml"
     assert not staged.exists()
+    config_path = _state(ws, name).parent / "config.yaml"
+    config_bytes = config_path.read_bytes()
+    drifted_config = yaml.safe_load(config_bytes)
+    drifted_config["baseline_checks"] = [*drifted_config.get("baseline_checks", []), ["python3", "-c", "pass"]]
+    config_path.write_text(yaml.safe_dump(drifted_config), encoding="utf-8")
+    assert learn("wrong-checks", "approve", ref, "--proposal", token).returncode != 0
+    assert not staged.exists()
+    config_path.write_bytes(config_bytes)
     retained = patch.read_bytes()
     patch.write_bytes(retained + b"\n")
     assert learn("patch-drift", "approve", ref, "--proposal", token).returncode != 0
