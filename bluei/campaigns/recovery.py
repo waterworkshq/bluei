@@ -30,7 +30,7 @@ import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from .state import CampaignStateManager
 from .types import PhaseStatus
@@ -163,13 +163,20 @@ class RecoveryReport:
 
 
 class CampaignRecoveryError(RuntimeError):
-    """Raised when campaign startup reconciliation finds inconsistencies."""
+    """Raised when startup reconciliation finds inconsistencies or cannot run.
 
-    def __init__(self, report: RecoveryReport):
+    ``report`` is the recovery report for inconsistencies; ``error`` carries
+    the reason when the campaign state could not be read at all.
+    """
+
+    def __init__(self, report: Optional[RecoveryReport], error: Optional[str] = None):
         self.report = report
-        super().__init__(
-            f"refusing to run campaign '{report.campaign_id}': {report.summary()}"
-        )
+        self.error = error
+        if report is not None:
+            message = f"refusing to run campaign '{report.campaign_id}': {report.summary()}"
+        else:
+            message = f"campaign recovery failed: {error}"
+        super().__init__(message)
 
 
 def _read_events(

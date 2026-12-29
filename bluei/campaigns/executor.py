@@ -248,7 +248,10 @@ class CampaignExecutor:
         with ExitStack() as cleanup:
             cleanup.callback(self._release_lock, lock_fd, lock_path)
             campaign = self.campaign_store.load(campaign_id)
-            report = reconcile_campaign(self.campaign_store, campaign_id)
+            try:
+                report = reconcile_campaign(self.campaign_store, campaign_id)
+            except OSError as exc:
+                raise CampaignRecoveryError(None, error=str(exc)) from exc
             if report.has_inconsistencies:
                 raise CampaignRecoveryError(report)
             if campaign.status == CampaignStatus.aborted:

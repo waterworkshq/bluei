@@ -255,6 +255,9 @@ def _cmd_campaign(rest: list[str]) -> int:
             else:
                 result = CampaignExecutor(campaign_store).run(campaign_id, dry_run=True)
         except CampaignRecoveryError as exc:
+            if exc.report is None:
+                print(f"bluei: {exc}", file=sys.stderr)
+                return 1
             _print_recovery_refusal("run", exc.report)
             return 2
         except FileNotFoundError as exc:
@@ -263,9 +266,6 @@ def _cmd_campaign(rest: list[str]) -> int:
                 print(f"bluei: campaign '{campaign_id}' not found.", file=sys.stderr)
             else:
                 print(f"bluei: campaign recovery failed: {exc}", file=sys.stderr)
-            return 1
-        except OSError as exc:
-            print(f"bluei: campaign recovery failed: {exc}", file=sys.stderr)
             return 1
         except ValueError as exc:
             print(f"bluei: {exc}", file=sys.stderr)
