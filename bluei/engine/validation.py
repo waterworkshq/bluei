@@ -173,7 +173,11 @@ atexit.register(_cleanup_validator_caches)
 
 
 def _validator_cache_dir(worktree: Path) -> Path:
-    """Private (0700) temp cache dir outside ``worktree``, reused and removed on exit."""
+    """Private (0700) temp cache dir outside ``worktree``, reused and removed on exit.
+
+    Raises ``OSError`` when no candidate outside the worktree exists, including
+    when the last-resort fallback resolves inside it.
+    """
     wt = Path(worktree).resolve()
     cached = _VALIDATOR_CACHE_DIRS.get(wt)
     if cached is not None:

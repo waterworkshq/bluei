@@ -1034,12 +1034,17 @@ def test_validator_cache_fallback_inside_worktree_fails_closed(tmp_path, monkeyp
     assert not list(wt.rglob("bluei-validator-cache-*"))
 
     log = tmp_path / "log.txt"
+    marker = tmp_path / "smoke-ran.txt"
     results = validation.run_named_checks(
-        wt, {"smoke": ["python3", "-c", "pass"]}, log, "baseline"
+        wt,
+        {"smoke": ["python3", "-c", f"open({str(marker)!r}, 'w').write('ran')"]},
+        log,
+        "baseline",
     )
     assert results["smoke"]["available"] is False
     assert results["smoke"]["unavailable_reason"] == "validator-cache-unavailable"
     assert results["smoke"]["rc"] == validation.RC_UNAVAILABLE
+    assert not marker.exists()
     assert not list(wt.rglob("bluei-validator-cache-*"))
     assert "unavailable_reason=validator-cache-unavailable" in log.read_text()
     assert validation._VALIDATOR_CACHE_DIRS == {}
