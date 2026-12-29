@@ -296,6 +296,7 @@ Supports text, JSON, HTML, and PDF formats.{RESET}
 
 {BOLD}Options:{RESET}
   --format {CYAN}<fmt>{RESET}               Output format: text, json, html, pdf
+                            {DIM}(--funnel supports text or json only){RESET}
   --output, -o {CYAN}<path>{RESET}          Output file path
   --days {CYAN}<n>{RESET}                   Days of history (default: 30)
   --funnel                   {DIM}Read-only outcome funnel from repo state (text or json){RESET}

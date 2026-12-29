@@ -1074,7 +1074,7 @@ bluei report <project-name> [options]
 | `--format <fmt>` | string | `pdf` | Output format: `pdf`, `text`, `json`, `html`, `whatsapp` |
 | `--output, -o <path>` | string | — | Output file path |
 | `--days <n>` | int | `30` | Days of history |
-| `--funnel` | flag | off | Print the read-only outcome funnel from existing repo state (`text` table by default, `json` with `--format json`) |
+| `--funnel` | flag | off | Print the read-only outcome funnel from existing repo state (`text` table by default, `json` with `--format json`; `--format` must be `text` or `json` and `--watch` is rejected) |
 
 > Additional flags are passed through to the engine.
 
@@ -1082,13 +1082,36 @@ bluei report <project-name> [options]
 
 `bluei report <project> --funnel` joins the existing per-repository state files
 (`findings.jsonl`, `issues.json`, `state.json`, `retained_patch_events.jsonl`)
-into ordered counts for `discovered`, `admitted`, `attempted`, `verified`,
-`applied`, `discarded`, `resolved`, `needs_human`, and `published`, plus
-conversion ratios between adjacent stages (`None` where the preceding count is
-zero), per-rule counts for attempted/verified/applied/discarded/resolved, and
-the presence/record count of each source file. It is read-only: missing files
-and ledgers contribute zeros and are reported as missing. `--format json` emits
-the dict.
+into cumulative "ever reached" stage counts keyed per finding (uniquely; a
+reopened issue still counts as resolved and verified):
+
+- Primary path: `discovered` (findings) → `admitted` (unique non-suppressed
+  issues) → `attempted` (`fix_attempted` history, or verified) → `verified`
+  (retained patch pointer, `candidate patch verified` history detail,
+  `applied_fix_patch`/`discarded_fix_patches`, `patch-verified` finding
+  activity, `resolved_verified` history event, or current
+  `resolved_verified`/`resolved_merged` status) → `applied` (`applied_fix_patch`,
+  `applied` ledger events including every batch member, `pr_opened` history, or
+  `github.pr_number` — the live-PR repair path) → `resolved` (any `resolved_*`
+  history event or current status) → `published` (`github.pr_number`/`pr_url`,
+  `pr_opened` history/status, or `state.json` PR `created[]` entries).
+- Side exits (counted, but no ratios into or out of them): `discarded`
+  (`discarded_fix_patches` or `discarded` ledger events) and `needs_human`
+  (a `needs-human-*` history event or current status). `fix_failed_verification`
+  is not an `IssueStatus` member, remains actionable, and is excluded from
+  `needs_human`.
+
+An issue without a `finding_id` is keyed by its own issue id and is never
+joined to finding-keyed events or activity. Conversion ratios exist only along
+the primary path (`discovered_to_admitted` … `resolved_to_published`) and are
+`None` where the preceding count is zero; side exits render as "side exit"
+without a conversion value. Per-rule counts cover
+attempted/verified/applied/discarded/resolved. Each source reports presence and
+record count (`state.json` counts top-level `created[]` entries). It is
+read-only: missing files and ledgers contribute zeros and are reported as
+missing. With `--funnel`, `--format` supports `text` (default) or `json` only
+(other formats exit 1) and `--watch` is rejected with exit 1; `--output <path>`
+(or `-o`, `--output=<path>`) writes the rendered output to a file.
 
 **Examples:**
 

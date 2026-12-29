@@ -32,18 +32,23 @@ def _cmd_report(name: str, passthrough: list[str]):
     fmt = "text"
     output = None
     days = 30
-    for arg in passthrough:
+    for i, arg in enumerate(passthrough):
         if arg.startswith("--format="):
             fmt = arg.split("=", 1)[1]
-        elif arg == "--format" and passthrough.index(arg) + 1 < len(passthrough):
-            fmt = passthrough[passthrough.index(arg) + 1]
+        elif arg == "--format" and i + 1 < len(passthrough):
+            fmt = passthrough[i + 1]
         elif arg.startswith("--output="):
             output = arg.split("=", 1)[1]
-        elif arg == "-o" and passthrough.index(arg) + 1 < len(passthrough):
-            output = passthrough[passthrough.index(arg) + 1]
+        elif arg in ("--output", "-o") and i + 1 < len(passthrough):
+            output = passthrough[i + 1]
         elif arg.startswith("--days="):
             try:
                 days = int(arg.split("=", 1)[1])
+            except ValueError:
+                pass
+        elif arg == "--days" and i + 1 < len(passthrough):
+            try:
+                days = int(passthrough[i + 1])
             except ValueError:
                 pass
 
@@ -60,6 +65,12 @@ def _cmd_report(name: str, passthrough: list[str]):
     if _has_flag(passthrough, "--funnel"):
         from bluei.engine.funnel import load_outcome_funnel, render_funnel_text
 
+        if _has_flag(passthrough, "--watch"):
+            print(
+                "bluei: report --funnel does not support --watch",
+                file=sys.stderr,
+            )
+            return 1
         if fmt not in ("text", "json"):
             print(
                 "bluei: report --funnel supports --format text or json",

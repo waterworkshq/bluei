@@ -11,11 +11,14 @@ from pathlib import Path
 import pytest
 
 from bluei.engine.funnel import (
+    SIDE_EXITS,
     STAGE_ORDER,
     build_outcome_funnel,
     load_outcome_funnel,
     render_funnel_text,
 )
+
+ALL_STAGES = (*STAGE_ORDER, *SIDE_EXITS)
 
 ROOT = Path(__file__).resolve().parents[1]
 BLUEI_CLI = ROOT / "bin" / "bluei.py"
@@ -134,10 +137,16 @@ def test_each_stage_and_ratios():
     assert ratios["admitted_to_attempted"] == pytest.approx(1.0)
     assert ratios["attempted_to_verified"] == pytest.approx(2 / 3)
     assert ratios["verified_to_applied"] == pytest.approx(0.5)
-    assert ratios["applied_to_discarded"] == 0.0
-    assert ratios["discarded_to_resolved"] is None
-    assert ratios["resolved_to_needs_human"] == pytest.approx(1.0)
-    assert ratios["needs_human_to_published"] == pytest.approx(1.0)
+    assert ratios["applied_to_resolved"] == pytest.approx(1.0)
+    assert ratios["resolved_to_published"] == pytest.approx(1.0)
+    assert set(ratios) == {
+        "discovered_to_admitted",
+        "admitted_to_attempted",
+        "attempted_to_verified",
+        "verified_to_applied",
+        "applied_to_resolved",
+        "resolved_to_published",
+    }
     assert result["by_rule"] == {
         "ruff-b904": {
             "attempted": 1,
@@ -190,7 +199,13 @@ def test_discarded_then_retained_and_applied_counts_once_in_each():
     }
     events = [
         {"event": "discard-started", "finding_ids": ["f1"]},
-        {"event": "discarded", "finding_ids": ["f1"], "rules": ["ruff-b904"]},
+        {
+            "event": "discarded",
+            "finding_ids": ["f1"],
+            "patch_name": "local-fix-f1.patch",
+            "patch_sha256": "abc123",
+            "reason": "wrong target",
+        },
         {"event": "apply-started", "finding_ids": ["f1"]},
         {"event": "applied", "finding_ids": ["f1"], "rules": ["ruff-b904"]},
     ]
@@ -235,7 +250,7 @@ def test_missing_ledgers_produce_zeros_and_explicit_sources():
     assert result["stages"]["discovered"] == 1
     assert all(
         result["stages"][name] == 0
-        for name in STAGE_ORDER
+        for name in ALL_STAGES
         if name != "discovered"
     )
     assert result["by_rule"] == {}
@@ -252,7 +267,7 @@ def test_missing_ledgers_produce_zeros_and_explicit_sources():
 
 def test_empty_repo_is_all_zeros(tmp_path):
     missing = load_outcome_funnel(tmp_path / "absent-state")
-    for stage in STAGE_ORDER:
+    for stage in ALL_STAGES:
         assert missing["stages"][stage] == 0
     assert all(value is None for value in missing["ratios"].values())
     assert missing["by_rule"] == {}
@@ -264,7 +279,7 @@ def test_empty_repo_is_all_zeros(tmp_path):
     empty = build_outcome_funnel(
         findings=[], issues={"issues": []}, state={}, events=[]
     )
-    assert all(empty["stages"][stage] == 0 for stage in STAGE_ORDER)
+    assert all(empty["stages"][stage] == 0 for stage in ALL_STAGES)
     assert all(value is None for value in empty["ratios"].values())
     assert all(entry["present"] for entry in empty["sources"].values())
 
@@ -273,7 +288,7 @@ def test_verified_and_published_sources():
     issues = {
         "issues": [
             _issue("f1", status="needs-human-refactor-review"),
-            _issue("f2", history=[{"event": "open"}, {"event": "patch-verified"}]),
+            _issue("f2"),
             _issue("f3", selected_fix_patch="/state/selected-fix-f3.patch"),
             _issue("f4", status="pr_opened"),
         ]
@@ -302,7 +317,7 @@ def test_verified_and_published_sources():
         events=[],
     )
 
-    assert result["stages"]["verified"] == 3  # f2 history, f3 pointer, f5 activity
+    assert result["stages"]["verified"] == 2  # f3 pointer, f5 activity
     assert result["stages"]["needs_human"] == 1
     assert result["stages"]["published"] == 2  # f4 status, f6 created PR
 
@@ -346,8 +361,9 @@ def test_render_text_table_contains_stages_rules_and_sources():
     text = render_funnel_text(result)
 
     assert "Outcome Funnel" in text
-    for stage in STAGE_ORDER:
+    for stage in ALL_STAGES:
         assert stage in text
+    assert "side exit" in text
     assert "ruff-b904" in text
     assert "findings.jsonl: present (1 records)" in text
     assert "state.json: missing (0 records)" in text
@@ -439,7 +455,7 @@ def test_cli_report_funnel_text_and_json(tmp_path):
     rows = {
         line.split()[0]: line.split()[1]
         for line in text_run.stdout.splitlines()
-        if line.split() and line.split()[0] in STAGE_ORDER
+        if line.split() and line.split()[0] in ALL_STAGES
     }
     assert rows == {
         "discovered": "2",
@@ -484,3 +500,242 @@ def test_cli_report_funnel_text_and_json(tmp_path):
         "present": True,
         "records": 1,
     }
+
+
+def test_live_pr_repair_counts_verified_applied_resolved_published():
+    findings = [_finding("f1")]
+    issues = {
+        "issues": [
+            _issue(
+                "f1",
+                status="resolved_verified",
+                history=[
+                    {"event": "open"},
+                    {"event": "fix_attempted"},
+                    {"event": "pr_opened"},
+                    {"event": "resolved_verified"},
+                ],
+                github={
+                    "pr_number": 7,
+                    "pr_url": "https://example.invalid/pull/7",
+                },
+            )
+        ]
+    }
+    result = build_outcome_funnel(
+        findings=findings, issues=issues, state={}, events=[]
+    )
+
+    assert result["stages"]["verified"] == 1
+    assert result["stages"]["applied"] == 1
+    assert result["stages"]["resolved"] == 1
+    assert result["stages"]["published"] == 1
+    assert result["by_rule"]["ruff-b904"]["applied"] == 1
+
+
+def test_batch_retained_patch_without_fix_attempted_counts_attempted_and_verified():
+    findings = [_finding("f1")]
+    issues = {
+        "issues": [
+            _issue(
+                "f1",
+                status="open",
+                history=[{"event": "open"}],
+                verified_fix_patch="/state/batch-fix-b1.patch",
+            )
+        ]
+    }
+    result = build_outcome_funnel(
+        findings=findings, issues=issues, state={}, events=[]
+    )
+
+    assert result["stages"]["attempted"] == 1
+    assert result["stages"]["verified"] == 1
+    assert result["stages"]["applied"] == 0
+    assert result["by_rule"]["ruff-b904"]["attempted"] == 1
+    assert result["by_rule"]["ruff-b904"]["verified"] == 1
+
+
+def test_reopened_issue_still_counts_as_ever_resolved():
+    findings = [_finding("f1")]
+    issues = {
+        "issues": [
+            _issue(
+                "f1",
+                status="open",
+                history=[
+                    {"event": "open"},
+                    {"event": "fix_attempted"},
+                    {"event": "resolved_verified"},
+                    {"event": "open"},
+                ],
+            )
+        ]
+    }
+    result = build_outcome_funnel(
+        findings=findings, issues=issues, state={}, events=[]
+    )
+
+    assert result["stages"]["resolved"] == 1
+    assert result["stages"]["verified"] == 1
+    assert result["stages"]["published"] == 0
+
+
+def test_fix_failed_verification_is_not_needs_human():
+    findings = [_finding("f1")]
+    issues = {
+        "issues": [
+            _issue(
+                "f1",
+                status="fix_failed_verification",
+                history=[
+                    {"event": "open"},
+                    {"event": "fix_attempted"},
+                    {"event": "fix_failed_verification"},
+                ],
+            )
+        ]
+    }
+    result = build_outcome_funnel(
+        findings=findings, issues=issues, state={}, events=[]
+    )
+
+    assert result["stages"]["needs_human"] == 0
+    assert result["stages"]["attempted"] == 1
+    assert result["stages"]["resolved"] == 0
+
+
+def test_mismatched_finding_id_between_issue_and_event_no_double_count():
+    findings = [_finding("f1"), _finding("f2")]
+    issues = {
+        "issues": [
+            _issue(
+                "f1",
+                status="resolved_verified",
+                history=[
+                    {"event": "open"},
+                    {"event": "fix_attempted"},
+                    {"event": "resolved_verified"},
+                ],
+            )
+        ]
+    }
+    events = [
+        {
+            "event": "applied",
+            "finding_ids": ["f2"],
+            "rules": ["ruff-b904"],
+            "patch_name": "batch-fix-b1.patch",
+        }
+    ]
+    result = build_outcome_funnel(
+        findings=findings, issues=issues, state={}, events=events
+    )
+
+    assert result["stages"]["admitted"] == 1
+    assert result["stages"]["attempted"] == 1
+    assert result["stages"]["verified"] == 1
+    assert result["stages"]["applied"] == 1
+    assert result["stages"]["resolved"] == 1
+    assert result["by_rule"]["ruff-b904"]["applied"] == 1
+
+
+def test_cli_report_funnel_rejects_html_format(tmp_path):
+    ws, _state_dir = _funnel_ws(tmp_path)
+    run = subprocess.run(
+        [
+            sys.executable,
+            str(BLUEI_CLI),
+            "report",
+            "funnel-repo",
+            "--funnel",
+            "--format",
+            "html",
+        ],
+        env=_env(ws),
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert run.returncode == 1
+    assert "text or json" in run.stderr
+
+
+def test_cli_report_funnel_rejects_watch(tmp_path):
+    ws, _state_dir = _funnel_ws(tmp_path)
+    run = subprocess.run(
+        [
+            sys.executable,
+            str(BLUEI_CLI),
+            "report",
+            "funnel-repo",
+            "--funnel",
+            "--watch",
+        ],
+        env=_env(ws),
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert run.returncode == 1
+    assert "watch" in run.stderr.lower()
+
+
+def test_cli_report_funnel_output_space_form_writes_file(tmp_path):
+    ws, _state_dir = _funnel_ws(tmp_path)
+    out = tmp_path / "funnel.txt"
+    run = subprocess.run(
+        [
+            sys.executable,
+            str(BLUEI_CLI),
+            "report",
+            "funnel-repo",
+            "--funnel",
+            "--output",
+            str(out),
+        ],
+        env=_env(ws),
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert out.is_file()
+    assert "Outcome Funnel" in out.read_text(encoding="utf-8")
+
+
+def test_ratios_only_along_primary_path():
+    result = build_outcome_funnel(
+        findings=[_finding("f1")],
+        issues={"issues": [_issue("f1")]},
+        state={},
+        events=[],
+    )
+    primary_pairs = {
+        f"{previous}_to_{current}"
+        for previous, current in zip(STAGE_ORDER, STAGE_ORDER[1:])
+    }
+    assert set(result["ratios"]) == primary_pairs
+    assert result["ratios"]["discovered_to_admitted"] == 1.0
+    assert result["ratios"]["admitted_to_attempted"] == 0.0
+    assert result["ratios"]["attempted_to_verified"] is None
+    assert all(
+        "discarded" not in key and "needs_human" not in key
+        for key in result["ratios"]
+    )
+
+
+def _funnel_ws(tmp_path):
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    repo = tmp_path / "target"
+    repo.mkdir()
+    state_dir = _register(ws, "funnel-repo", repo)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "findings.jsonl").write_text(
+        json.dumps(_finding("f1")) + "\n", encoding="utf-8"
+    )
+    return ws, state_dir
