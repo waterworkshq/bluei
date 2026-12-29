@@ -178,14 +178,20 @@ def _validator_cache_dir(worktree: Path) -> Path:
     cached = _VALIDATOR_CACHE_DIRS.get(wt)
     if cached is not None:
         return cached
-    for base in (Path(tempfile.gettempdir()), Path.home() / ".cache", wt.parent):
-        if base.resolve().is_relative_to(wt):
-            continue
+    for kind in ("temp", "home", "parent"):
         try:
+            if kind == "temp":
+                base = Path(tempfile.gettempdir())
+            elif kind == "home":
+                base = Path.home() / ".cache"
+            else:
+                base = wt.parent
+            if base.resolve().is_relative_to(wt):
+                continue
             base.mkdir(parents=True, exist_ok=True)
             path = Path(tempfile.mkdtemp(prefix="bluei-validator-cache-", dir=str(base)))
             break
-        except OSError:
+        except (OSError, RuntimeError):
             continue
     else:
         path = Path(tempfile.mkdtemp(prefix="bluei-validator-cache-"))

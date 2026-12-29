@@ -911,6 +911,27 @@ def test_untracked_module_still_pauses_with_pytest_cache_guard(
     )
 
 
+def test_validator_cache_dir_handles_unresolvable_home(tmp_path, monkeypatch):
+    from bluei.engine import validation
+
+    fake_tmp = tmp_path / "temp"
+    fake_tmp.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setattr(validation, "_VALIDATOR_CACHE_DIRS", {}, raising=False)
+    monkeypatch.setattr(validation.tempfile, "gettempdir", lambda: str(fake_tmp))
+
+    def _no_home():
+        raise RuntimeError("Could not determine home directory.")
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "home", staticmethod(_no_home))
+        d = validation._validator_cache_dir(work)
+        env = validation._cache_safe_env(work)
+    assert d.is_dir() and not d.resolve().is_relative_to(work.resolve())
+    assert d.resolve().is_relative_to(fake_tmp.resolve())
+    assert env["PYTHONPYCACHEPREFIX"] == str(d / "pycache")
+
 @pytest.mark.parametrize("limits", [{"max_files_changed": None}, {"max_loc_diff": "abc"}])
 def test_review_push_boundary_refuses_malformed_limits_closed(tmp_path, limits):
     worktree = _make_git_worktree(tmp_path)
