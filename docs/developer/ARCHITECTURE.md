@@ -159,7 +159,7 @@ the plugin contract.
 
 A detected issue. Fields include:
 
-- `finding_id`, `repo`, `path`, `line` — location
+- `finding_id`, `repo`, `path`, `line`, `column` — location (`column` is `None` when absent or zero)
 - `rule` — the detection rule (e.g., `ruff-b904`, `type-explicit-any`)
 - `snippet`, `confidence` — evidence and confidence score
 - `fix_attempts`, `last_fix_error`, `fix_success` — failure memory (see Directive Seeding)
@@ -506,7 +506,7 @@ All state is stored under `$QA_AGENT_WORKSPACE/repos/<repo>/state/`:
 
 Each state file follows a specific JSONL/JSON schema. Key record types:
 
-- **findings.jsonl** — `Finding` records: `finding_id`, `repo`, `path`, `line`, `rule`, `snippet`, `confidence`, `fix_attempts`, `last_fix_error`, `fix_success`, `refactor_class`, `refactor_phase`
+- **findings.jsonl** — `Finding` records: `finding_id`, `repo`, `path`, `line`, `column`, `rule`, `snippet`, `confidence`, `fix_attempts`, `last_fix_error`, `fix_success`, `refactor_class`, `refactor_phase`
 - **health_history.jsonl** — Health snapshots: component scores, overall score, timestamp
 - **escalation_log.jsonl** — Escalation events: `timestamp`, `findings[].type` (info/warning/error), `findings[].message`
 - **cost_log.jsonl** — Cost records: `model`, `input_tokens`, `output_tokens`, `estimated_cost`, `timestamp`
