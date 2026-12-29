@@ -161,25 +161,35 @@ _MODULE_PROBE_CODE = (
 )
 
 
-_VALIDATOR_CACHE_DIR: Optional[Path] = None
+_VALIDATOR_CACHE_DIRS: Dict[Path, Path] = {}
+
+
+def _cleanup_validator_caches() -> None:
+    for cached in _VALIDATOR_CACHE_DIRS.values():
+        shutil.rmtree(cached, ignore_errors=True)
+
+
+atexit.register(_cleanup_validator_caches)
 
 
 def _validator_cache_dir(worktree: Path) -> Path:
-    """Private (0700) temp cache dir outside ``worktree``, removed on exit."""
-    global _VALIDATOR_CACHE_DIR
+    """Private (0700) temp cache dir outside ``worktree``, reused and removed on exit."""
     wt = Path(worktree).resolve()
-    if _VALIDATOR_CACHE_DIR is not None and not _VALIDATOR_CACHE_DIR.resolve().is_relative_to(wt):
-        return _VALIDATOR_CACHE_DIR
-    parent = None
-    if Path(tempfile.gettempdir()).resolve().is_relative_to(wt):
-        root = Path.home() / ".cache"
-        if not root.resolve().is_relative_to(wt):
-            root.mkdir(parents=True, exist_ok=True)
-            parent = str(root)
-    path = Path(tempfile.mkdtemp(prefix="bluei-validator-cache-", dir=parent))
-    atexit.register(shutil.rmtree, path, ignore_errors=True)
-    if _VALIDATOR_CACHE_DIR is None:
-        _VALIDATOR_CACHE_DIR = path
+    cached = _VALIDATOR_CACHE_DIRS.get(wt)
+    if cached is not None:
+        return cached
+    for base in (Path(tempfile.gettempdir()), Path.home() / ".cache", wt.parent):
+        if base.resolve().is_relative_to(wt):
+            continue
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            path = Path(tempfile.mkdtemp(prefix="bluei-validator-cache-", dir=str(base)))
+            break
+        except OSError:
+            continue
+    else:
+        path = Path(tempfile.mkdtemp(prefix="bluei-validator-cache-"))
+    _VALIDATOR_CACHE_DIRS[wt] = path
     return path
 
 

@@ -918,7 +918,7 @@ def test_validator_cache_dir_outside_each_worktree(tmp_path, monkeypatch):
     fake_tmp.mkdir()
     fake_home = tmp_path / "home"
     fake_home.mkdir()
-    monkeypatch.setattr(validation, "_VALIDATOR_CACHE_DIR", None)
+    monkeypatch.setattr(validation, "_VALIDATOR_CACHE_DIRS", {}, raising=False)
     monkeypatch.setattr(validation.tempfile, "gettempdir", lambda: str(fake_tmp))
     monkeypatch.setenv("HOME", str(fake_home))
 
@@ -926,11 +926,30 @@ def test_validator_cache_dir_outside_each_worktree(tmp_path, monkeypatch):
     first.mkdir()
     d1 = validation._validator_cache_dir(first)
     assert d1.is_dir() and not d1.resolve().is_relative_to(first.resolve())
+    assert validation._validator_cache_dir(first) == d1
 
     containing = d1.parent
     d2 = validation._validator_cache_dir(containing)
     assert d2.resolve() != d1.resolve()
     assert not d2.resolve().is_relative_to(containing.resolve())
+    # Replacement dir must be cached for reuse, not re-created per call.
+    assert validation._validator_cache_dir(containing) == d2
+
+
+def test_validator_cache_dir_outside_when_both_temp_and_home_inside(tmp_path, monkeypatch):
+    from bluei.engine import validation
+
+    wt = tmp_path / "wt-root"
+    (wt / "tmp").mkdir(parents=True)
+    (wt / "home").mkdir()
+    monkeypatch.setattr(validation, "_VALIDATOR_CACHE_DIRS", {}, raising=False)
+    monkeypatch.setattr(validation.tempfile, "gettempdir", lambda: str(wt / "tmp"))
+    monkeypatch.setenv("HOME", str(wt / "home"))
+
+    d = validation._validator_cache_dir(wt)
+    assert d.is_dir() and not d.resolve().is_relative_to(wt.resolve())
+    assert validation._validator_cache_dir(wt) == d
+
 
 def test_per_finding_scope_caps_measure_incremental_diff(
     tmp_path, make_finding, monkeypatch
