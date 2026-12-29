@@ -84,7 +84,7 @@ def _parse(rest: list[str]) -> Optional[dict]:
     return options
 
 
-def _describe(issue: dict, pointer: str, provenance_key: str) -> dict:
+def _describe(issue: dict, pointer: str, provenance_key: str, state_dir: Path, workspace: Path) -> dict:
     provenance = issue.get(provenance_key) or {}
     from bluei.engine.retained_patches import is_applicable
 
@@ -99,9 +99,9 @@ def _describe(issue: dict, pointer: str, provenance_key: str) -> dict:
         "prefix": provenance.get("prefix"),
         "base": provenance.get("base"),
         "retained_at": provenance.get("retained_at"),
-        # The same shape test the resolver applies, so list never promises
-        # more than apply will accept.
-        "applicable": is_applicable(provenance),
+        # The same record, location and containment tests the resolver applies,
+        # so list never promises more than apply will accept.
+        "applicable": is_applicable(provenance, state_dir=state_dir, workspace=workspace),
     }
 
 
@@ -133,7 +133,8 @@ def _cmd_patches(name: str, passthrough: list[str]) -> int:
 
     if parsed["sub"] == "list":
         pending = rp.pending_issues(issues_data)
-        rows = [_describe(issue, rp.pointer(issue), rp.PROVENANCE_KEY) for issue in pending]
+        rows = [_describe(issue, rp.pointer(issue), rp.PROVENANCE_KEY, state_dir,
+                        config_mgr.workspace) for issue in pending]
         if parsed["json"]:
             print(json.dumps(rows, indent=2, sort_keys=True))
         elif not rows:

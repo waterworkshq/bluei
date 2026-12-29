@@ -138,8 +138,9 @@ class TestProvenance:
             )
 
     def test_is_applicable_mirrors_the_resolver(self, tmp_path):
-        """`list` promises exactly what apply accepts: a relative location for
-        solo/selected patches, an absolute one for batch patches only."""
+        """`list` promises exactly what apply accepts: complete fields, a
+        relative location inside state for solo/selected patches, an absolute
+        one inside a trusted root for batch patches only."""
         repo = _repo(tmp_path)
         state_dir = tmp_path / "state"
         patch = _retain(repo, state_dir)
@@ -147,19 +148,34 @@ class TestProvenance:
             patch_path=patch, state_dir=state_dir, base=None, checks=_checks(),
             prefix="local-fix", finding_ids=["f1"], issue_ids=[],
         )
-        assert rp.is_applicable(solo) is True
+        complete = {**solo, "base": "0" * 40}
+        assert rp.is_applicable(complete) is True
+        assert rp.is_applicable(complete, state_dir=state_dir) is True
         assert rp.is_applicable(None) is False
-        assert rp.is_applicable({**solo, "patch_sha256": None}) is False
+        assert rp.is_applicable({**complete, "patch_sha256": None}) is False
+        assert rp.is_applicable({**complete, "base": None}) is False
+        assert rp.is_applicable({**complete, "checks_sha256": ""}) is False
+        assert rp.is_applicable({**complete, "prefix": "campaign-fix"}) is False
+        # A relative path that climbs out of state is not applicable.
+        assert rp.is_applicable({**complete, "patch_rel": "../elsewhere/x.patch"},
+                                state_dir=state_dir) is False
+        assert rp.is_applicable({**complete, "patch_rel": "/etc/passwd"},
+                                state_dir=state_dir) is False
         # A solo record demoted to an absolute location: apply refuses it, so
         # list must not call it applicable.
-        demoted = {**solo, "patch_rel": None, "patch_path": str(patch)}
+        demoted = {**complete, "patch_rel": None, "patch_path": str(patch)}
         assert rp.is_applicable(demoted) is False
-        batch = {**solo, "patch_rel": None, "patch_path": str(tmp_path / "batch-fix-x.patch"),
+        batch_path = tmp_path / "batch-fix-x.patch"
+        batch = {**complete, "patch_rel": None, "patch_path": str(batch_path),
                  "prefix": "batch-fix", "patch_name": "batch-fix-x.patch"}
-        assert rp.is_applicable(batch) is True
-        assert rp.is_applicable({**batch, "prefix": "local-fix"}) is False
-        assert rp.is_applicable({**batch, "patch_path": str(tmp_path / "other.patch")}) is False
-        assert rp.is_applicable({**solo, "patch_name": "campaign-fix-x.patch"}) is False
+        # Absolute batch records count only under a trusted root (the default
+        # batch dir or the workspace).
+        assert rp.is_applicable(batch) is False
+        assert rp.is_applicable(batch, workspace=tmp_path) is True
+        assert rp.is_applicable({**batch, "prefix": "local-fix"}, workspace=tmp_path) is False
+        assert rp.is_applicable({**batch, "patch_path": str(tmp_path / "other.patch")},
+                                workspace=tmp_path) is False
+        assert rp.is_applicable({**complete, "patch_name": "campaign-fix-x.patch"}) is False
 
 
 # ---------------------------------------------------------------------------

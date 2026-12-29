@@ -246,16 +246,31 @@ def _recorded_location(provenance: Dict[str, Any]) -> tuple:
     return None, absolute
 
 
-def is_applicable(provenance: Optional[Dict[str, Any]]) -> bool:
-    """Whether apply would accept this retention record's shape (digest and
-    location); the resolver still checks the file itself."""
-    if not isinstance(provenance, dict) or not provenance.get("patch_sha256"):
+def is_applicable(provenance: Optional[Dict[str, Any]], state_dir: Optional[Path] = None,
+                   workspace: Optional[Path] = None) -> bool:
+    """Whether apply would accept this retention record: complete fields and
+    a location inside repository state (relative) or a trusted batch root
+    (absolute, batch-only). The resolver still checks the file itself."""
+    if not isinstance(provenance, dict):
+        return False
+    for key in ("patch_sha256", "base", "checks_sha256", "prefix"):
+        if not isinstance(provenance.get(key), str) or not provenance[key]:
+            return False
+    if provenance["prefix"] not in PATCH_PREFIXES:
         return False
     try:
-        _recorded_location(provenance)
+        rel, absolute = _recorded_location(provenance)
     except PatchRefusal:
         return False
-    return True
+    if rel is not None:
+        if Path(rel).is_absolute():
+            return False
+        if state_dir is not None:
+            base_dir = Path(state_dir).resolve()
+            return (base_dir / rel).resolve().is_relative_to(base_dir)
+        return ".." not in Path(rel).parts
+    resolved = Path(absolute).resolve()
+    return any(resolved.is_relative_to(root.resolve()) for root in _trusted_roots(workspace))
 
 
 def resolve_patch(state_dir: Path, provenance: Dict[str, Any],
