@@ -215,6 +215,12 @@ def _collect_ruff_identity_groups(
     snippet)`` legacy key. When two or more distinct columns share that key,
     the legacy record is recorded in ``ambiguous_legacy`` and kept isolated
     from every column group.
+
+    Same-batch separation of a columnless and a columned finding under one
+    legacy key (enforced in ``append_findings``) is intra-batch only; once
+    persisted as one columnless record plus exactly one positive column, the
+    single-column rule above applies and they form one alias group on the next
+    load.
     """
     groups: Dict[Tuple[str, str, Any, str, str], Dict[str, Any]] = {}
     if path.exists():
@@ -315,7 +321,9 @@ def _collect_ruff_identity_groups(
 
 
 def _load_ruff_identities(
-    path: Path, aliases: Optional[Dict[str, set[str]]] = None,
+    path: Path,
+    aliases: Optional[Dict[str, set[str]]] = None,
+    ambiguous_legacy: Optional[Dict[Tuple[str, str, Any, str, str], str]] = None,
 ) -> Dict[tuple, str]:
     """Map Ruff diagnostic identity -> earliest persisted finding_id.
 
@@ -326,8 +334,16 @@ def _load_ruff_identities(
     so a trailing-whitespace difference is ambiguous and must not merge.
     Columnless legacy records only alias a columned identity when a single
     positive column matches the legacy key.
+
+    When ``ambiguous_legacy`` is supplied, it is updated in place with
+    ambiguous legacy keys mapped to their earliest columnless ``finding_id``
+    in the same pass.
     """
-    identities, _, _, _, _ = _collect_ruff_identity_groups(path, aliases=aliases)
+    identities, _, _, _, collected_ambiguous = _collect_ruff_identity_groups(
+        path, aliases=aliases
+    )
+    if ambiguous_legacy is not None:
+        ambiguous_legacy.update(collected_ambiguous)
     return identities
 
 

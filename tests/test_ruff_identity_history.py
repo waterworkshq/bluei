@@ -303,6 +303,34 @@ def test_columnless_and_columned_same_batch_do_not_merge(tmp_path):
     assert col1.finding_id == col1_id
 
 
+def test_columnless_and_columned_same_batch_reload_as_one_group(tmp_path):
+    findings_file = tmp_path / "findings.jsonl"
+    col_none = _current_finding(2, msg=MSG)
+    col_none.rule = "ruff-s311"
+    col_none.finding_id = stable_finding_id(REPO, PATH, 2, "ruff-s311", MSG)
+    col1 = _column_finding(2, 1, rule="ruff-s311")
+    col0_id, col1_id = col_none.finding_id, col1.finding_id
+    assert col0_id != col1_id
+
+    # Intra-batch separation keeps both persisted separately on write.
+    assert append_findings(findings_file, [col_none, col1]) == 2
+    assert col_none.finding_id == col0_id
+    assert col1.finding_id == col1_id
+
+    # Once persisted as one columnless + one positive column, reload merges
+    # them into a single alias group with no ambiguity entry.
+    aliases: dict[str, set[str]] = {}
+    ambiguous: dict[tuple, str] = {}
+    identities = _load_ruff_identities(
+        findings_file, aliases=aliases, ambiguous_legacy=ambiguous
+    )
+    assert aliases[col0_id] == {col0_id, col1_id}
+    assert aliases[col1_id] is aliases[col0_id]
+    assert ambiguous == {}
+    assert identities[(REPO, PATH, 2, "ruff-s311", MSG[:200])] == col0_id
+    assert identities[(REPO, PATH, 2, 1, "ruff-s311", MSG[:200])] == col0_id
+
+
 def test_intra_batch_columns_distinct_and_same_column_case_variants_merge(tmp_path):
     findings_file = tmp_path / "findings.jsonl"
     upper_col1 = _column_finding(2, 1, rule="ruff-B904")
