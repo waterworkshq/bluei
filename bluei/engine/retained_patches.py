@@ -104,7 +104,7 @@ def build_provenance(*, patch_path: Path, state_dir: Optional[Path], base: Optio
 # Selection and listing
 # ---------------------------------------------------------------------------
 
-def _pointer(issue: Dict[str, Any]) -> Optional[str]:
+def pointer(issue: Dict[str, Any]) -> Optional[str]:
     for key in POINTER_KEYS:
         value = issue.get(key)
         if value:
@@ -114,7 +114,7 @@ def _pointer(issue: Dict[str, Any]) -> Optional[str]:
 
 def pending_issues(issues_data: Dict[str, Any]) -> list:
     """Issues that still point at a retained patch, in file order."""
-    return [issue for issue in issues_data.get("issues", []) if _pointer(issue)]
+    return [issue for issue in issues_data.get("issues", []) if pointer(issue)]
 
 
 def _issue_ids(issue: Dict[str, Any]) -> set:
@@ -132,16 +132,16 @@ def select_pending(issues_data: Dict[str, Any], selector: str) -> list:
         raise PatchRefusal("a pending issue, finding id or patch name is required")
     matched = [
         issue for issue in pending_issues(issues_data)
-        if selector in _issue_ids(issue) or Path(_pointer(issue)).name == selector
-        or _pointer(issue) == selector
+        if selector in _issue_ids(issue) or Path(pointer(issue)).name == selector
+        or pointer(issue) == selector
     ]
-    patches = {_pointer(issue) for issue in matched}
+    patches = {pointer(issue) for issue in matched}
     if not matched:
         raise PatchRefusal(f"no pending patch matches {selector!r}")
     if len(patches) != 1:
         raise PatchRefusal(f"{selector!r} matches {len(patches)} different patches; name one patch")
     patch = next(iter(patches))
-    return [issue for issue in pending_issues(issues_data) if _pointer(issue) == patch]
+    return [issue for issue in pending_issues(issues_data) if pointer(issue) == patch]
 
 
 # ---------------------------------------------------------------------------
@@ -475,7 +475,7 @@ def discard_retained(*, state_dir: Path, issues_file: Path, issues_data: Dict[st
 
     issues = select_pending(issues_data, selector)
     provenance = issues[0].get(PROVENANCE_KEY) or {}
-    patch_name = Path(_pointer(issues[0])).name
+    patch_name = Path(pointer(issues[0])).name
     summary = {
         "patch_name": patch_name,
         "patch_sha256": provenance.get("patch_sha256"),
@@ -488,7 +488,7 @@ def discard_retained(*, state_dir: Path, issues_file: Path, issues_data: Dict[st
     append_event(state_dir, {"event": "discarded", **summary})
     for issue in issues:
         record = {
-            "patch": _pointer(issue), "patch_name": patch_name,
+            "patch": pointer(issue), "patch_name": patch_name,
             "patch_sha256": provenance.get("patch_sha256"), "reason": summary["reason"],
             "discarded_at": now_iso(),
         }
