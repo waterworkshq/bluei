@@ -178,7 +178,10 @@ def _validator_cache_dir(worktree: Path) -> Path:
     Raises ``OSError`` when no candidate outside the worktree exists, including
     when the last-resort fallback resolves inside it.
     """
-    wt = Path(worktree).resolve()
+    try:
+        wt = Path(worktree).resolve()
+    except (OSError, RuntimeError) as exc:
+        raise OSError(f"worktree path cannot be resolved: {worktree}: {exc}") from exc
     cached = _VALIDATOR_CACHE_DIRS.get(wt)
     if cached is not None:
         return cached

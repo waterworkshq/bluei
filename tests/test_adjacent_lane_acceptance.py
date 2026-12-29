@@ -1034,6 +1034,27 @@ def test_validator_cache_fallback_creation_errors_fail_closed(tmp_path, monkeypa
     assert validation._VALIDATOR_CACHE_DIRS == {}
 
 
+def test_validator_cache_unresolvable_worktree_fails_closed(tmp_path, monkeypatch):
+    """A worktree path that cannot be resolved (symlink loop) is an OSError, so
+    run_named_checks reports the checks unavailable instead of crashing."""
+    import os
+
+    from bluei.engine import validation
+
+    validation._VALIDATOR_CACHE_DIRS.clear()
+    loop_a = tmp_path / "loop-a"
+    loop_b = tmp_path / "loop-b"
+    os.symlink(loop_b, loop_a)
+    os.symlink(loop_a, loop_b)
+    with pytest.raises(OSError, match="cannot be resolved"):
+        validation._validator_cache_dir(loop_a)
+    results = validation.run_named_checks(
+        loop_a, {"tests": ["python3", "-c", "pass"]}, tmp_path / "run.log", "validate"
+    )
+    assert results["tests"]["available"] is False
+    assert results["tests"]["unavailable_reason"] == "validator-cache-unavailable"
+
+
 def test_validator_cache_fallback_inside_worktree_fails_closed(tmp_path, monkeypatch):
     from bluei.engine import validation
 
