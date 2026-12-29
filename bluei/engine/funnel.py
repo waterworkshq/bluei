@@ -29,7 +29,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from bluei.engine.jsonl import read_jsonl
-from bluei.engine.state import load_state
 
 # Primary path: each stage counts keys that ever reached it. Ratios only
 # follow this path.
@@ -477,10 +476,14 @@ def load_outcome_funnel(state_dir: Path) -> Dict[str, Any]:
     issues = _load_issues_raw(issues_path) if issues_present else None
 
     if state_present:
+        # Read raw: load_state swallows corrupt JSON as an empty default, which
+        # would make a truncated state.json indistinguishable from a valid one.
         try:
-            state = load_state(state_path)
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            if not isinstance(state, dict):
+                raise ValueError("state.json is not a JSON object")
         except (OSError, ValueError):
-            state = {}
+            state = None
             source_skips["state.json"] = 1
     else:
         state = None

@@ -1120,6 +1120,28 @@ def test_load_outcome_funnel_tolerates_invalid_utf8_in_any_source(
     assert f"{filename}: present (0 records, 1 skipped)" in text
 
 
+@pytest.mark.parametrize(
+    "payload",
+    ['{"created": [{"type": "pr"', "[]"],
+    ids=["truncated-json", "non-dict-root"],
+)
+def test_load_outcome_funnel_reports_corrupt_state_json_as_skipped(tmp_path, payload):
+    """A truncated or non-object state.json is skipped and counted, not
+    mistaken for a valid empty state the way load_state's default would."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "findings.jsonl").write_text(
+        json.dumps(_finding("f1")) + "\n", encoding="utf-8"
+    )
+    (state_dir / "state.json").write_text(payload, encoding="utf-8")
+    result = load_outcome_funnel(state_dir)
+    source = result["sources"]["state.json"]
+    assert source["present"] is True
+    assert source["records"] == 0
+    assert source["skipped"] == 1
+    assert "1 skipped" in render_funnel_text(result)
+
+
 def test_suppressed_detection_is_case_insensitive():
     findings = [_finding("f1"), _finding("f2"), _finding("f3")]
     issues = {
