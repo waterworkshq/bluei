@@ -405,3 +405,164 @@ class TestRuffAliasIdentity:
         current = json.loads((tmp_path / "discovery-current.json").read_text())
         assert current["detector_outcomes"]["markdown-identity"]["status"] == "failed"
         assert current["detector_outcomes"]["finding-identity"]["status"] == "failed"
+
+    @patch("bluei.engine.orchestrator.discover_findings")
+    def test_ruff_ambiguous_legacy_record_fails_closed(
+        self, mock_discover, tmp_path
+    ):
+        from bluei.engine.commands.context import RunContext
+        from bluei.engine.models import stable_finding_id
+
+        repo = str(tmp_path)
+        msg = "non-crypto random"
+        legacy_id = stable_finding_id(repo, "app.py", 2, "ruff-s311", msg)
+        findings_file = tmp_path / "findings.jsonl"
+        findings_file.write_text(
+            json.dumps({
+                "finding_id": legacy_id,
+                "repo": repo,
+                "path": "app.py",
+                "line": 2,
+                "rule": "ruff-s311",
+                "snippet": msg,
+                "confidence": 0.88,
+                "quick_win": False,
+                "safe_to_autofix": False,
+            }) + "\n",
+            encoding="utf-8",
+        )
+        f1 = _finding(
+            finding_id=stable_finding_id(repo, "app.py", 2, "ruff-s311", msg, column=1),
+            repo=repo, path="app.py", line=2, column=1, rule="ruff-s311", snippet=msg,
+        )
+        f2 = _finding(
+            finding_id=stable_finding_id(repo, "app.py", 2, "ruff-s311", msg, column=18),
+            repo=repo, path="app.py", line=2, column=18, rule="ruff-s311", snippet=msg,
+        )
+        mock_discover.return_value = [f1, f2]
+        ctx = RunContext(
+            args=_args(), repo_path=tmp_path, log_file=tmp_path / "run.log",
+            findings_file=findings_file, docs_index_file=tmp_path / "docs.json",
+            status_file=tmp_path / "status.json", state={},
+            issues_data={"issues": [_issue_for(legacy_id)]},
+            run_id="r2", run_issue_cycle=True, run_pr_cycle=False,
+        )
+
+        findings, written, eligible, suppressed, routed, blocked, cap_ok = run_discover_phase(ctx)
+        assert written == 2
+        assert f1.finding_id != legacy_id and f2.finding_id != legacy_id
+        assert f1.finding_id != f2.finding_id
+        assert eligible == [] and routed == []
+        assert suppressed == findings
+        assert ctx.detector_outcomes["finding-identity"]["status"] == "failed"
+        assert any(
+            f"Ruff alias conflict for {f1.finding_id}" in r
+            and f"ambiguous legacy record {legacy_id}" in r
+            for r in blocked
+        )
+        assert any(
+            f"Ruff alias conflict for {f2.finding_id}" in r
+            and f"ambiguous legacy record {legacy_id}" in r
+            for r in blocked
+        )
+
+    @patch("bluei.engine.orchestrator.discover_findings")
+    def test_ruff_single_position_adopts_legacy_record_without_conflict(
+        self, mock_discover, tmp_path
+    ):
+        from bluei.engine.commands.context import RunContext
+        from bluei.engine.models import stable_finding_id
+
+        repo = str(tmp_path)
+        msg = "non-crypto random"
+        legacy_id = stable_finding_id(repo, "app.py", 2, "ruff-s311", msg)
+        findings_file = tmp_path / "findings.jsonl"
+        findings_file.write_text(
+            json.dumps({
+                "finding_id": legacy_id,
+                "repo": repo,
+                "path": "app.py",
+                "line": 2,
+                "rule": "ruff-s311",
+                "snippet": msg,
+                "confidence": 0.88,
+                "quick_win": False,
+                "safe_to_autofix": False,
+            }) + "\n",
+            encoding="utf-8",
+        )
+        f1 = _finding(
+            finding_id=stable_finding_id(repo, "app.py", 2, "ruff-s311", msg, column=1),
+            repo=repo, path="app.py", line=2, column=1, rule="ruff-s311", snippet=msg,
+        )
+        mock_discover.return_value = [f1]
+        ctx = RunContext(
+            args=_args(), repo_path=tmp_path, log_file=tmp_path / "run.log",
+            findings_file=findings_file, docs_index_file=tmp_path / "docs.json",
+            status_file=tmp_path / "status.json", state={},
+            issues_data={"issues": [_issue_for(legacy_id)]},
+            run_id="r3", run_issue_cycle=True, run_pr_cycle=False,
+        )
+
+        _, written, eligible, suppressed, _, blocked, _ = run_discover_phase(ctx)
+        assert written == 0
+        assert f1.finding_id == legacy_id
+        assert eligible == [f1]
+        assert suppressed == []
+        assert not any("alias conflict" in r for r in blocked)
+        assert "finding-identity" not in ctx.detector_outcomes
+
+    @patch("bluei.engine.orchestrator.discover_findings")
+    def test_ruff_truncated_snippet_skips_legacy_conflict(
+        self, mock_discover, tmp_path
+    ):
+        from bluei.engine.commands.context import RunContext
+        from bluei.engine.models import stable_finding_id
+
+        repo = str(tmp_path)
+        long_a = "tail " * 50 + "AAAA"
+        long_b = "tail " * 50 + "BBBB"
+        legacy_id = stable_finding_id(repo, "app.py", 2, "ruff-s311", long_a)
+        col1_id = stable_finding_id(repo, "app.py", 2, "ruff-s311", long_a, column=1)
+        col18_id = stable_finding_id(repo, "app.py", 2, "ruff-s311", long_a, column=18)
+        findings_file = tmp_path / "findings.jsonl"
+        rows = [
+            (legacy_id, None),
+            (col1_id, 1),
+            (col18_id, 18),
+        ]
+        findings_file.write_text(
+            "".join(
+                json.dumps({
+                    "finding_id": fid,
+                    "repo": repo,
+                    "path": "app.py",
+                    "line": 2,
+                    "column": col,
+                    "rule": "ruff-s311",
+                    "snippet": long_a[:200],
+                    "confidence": 0.88,
+                }) + "\n"
+                for fid, col in rows
+            ),
+            encoding="utf-8",
+        )
+        # Distinct full message sharing the 200-char prefix must not conflict.
+        other = _finding(
+            finding_id=stable_finding_id(repo, "app.py", 2, "ruff-s311", long_b, column=1),
+            repo=repo, path="app.py", line=2, column=1, rule="ruff-s311", snippet=long_b[:200],
+        )
+        mock_discover.return_value = [other]
+        ctx = RunContext(
+            args=_args(), repo_path=tmp_path, log_file=tmp_path / "run.log",
+            findings_file=findings_file, docs_index_file=tmp_path / "docs.json",
+            status_file=tmp_path / "status.json", state={},
+            issues_data={"issues": []},
+            run_id="r4", run_issue_cycle=True, run_pr_cycle=False,
+        )
+
+        _, written, eligible, suppressed, _, blocked, _ = run_discover_phase(ctx)
+        assert written == 1
+        assert eligible == [other]
+        assert suppressed == []
+        assert not any("alias conflict" in r for r in blocked)

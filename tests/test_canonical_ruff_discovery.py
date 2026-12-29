@@ -341,3 +341,181 @@ def test_real_ruff_repo_scope_ast_guard_prefers_broad_except(tmp_path):
     assert not [
         f for f in findings if f.rule.casefold() == "ruff-e722"
     ], "plugin ruff-e722 must yield to the AST broad-except identity"
+
+
+# ---------------------------------------------------------------------------
+# Column identity & cross-producer dedupe (issue #19)
+# ---------------------------------------------------------------------------
+
+
+def test_plugin_and_native_share_columned_finding_id_and_dedupe(tmp_path, monkeypatch):
+    """Identical (row, column) merges to one; distinct column stays separate."""
+    from bluei.engine import linters
+    from bluei.engine.discovery import _dedupe_identical_diagnostics, _ruff_dedupe_key
+
+    (tmp_path / "setup.py").write_text("")
+    (tmp_path / "app.py").write_text("import random\nrandom.random(); random.random()\n")
+    msg = "Standard pseudo-random generators are not suitable for cryptographic purposes"
+    raw = json.dumps([
+        {
+            "code": "S311",
+            "filename": str(tmp_path / "app.py"),
+            "location": {"row": 2, "column": 1},
+            "message": msg,
+        },
+        {
+            "code": "S311",
+            "filename": str(tmp_path / "app.py"),
+            "location": {"row": 2, "column": 18},
+            "message": msg,
+        },
+    ])
+
+    plugin_findings = _load_plugin().parse_output(raw, tmp_path)
+    monkeypatch.setattr(linters, "_resolve_repository_tool", lambda *a, **k: "/usr/bin/ruff")
+    monkeypatch.setattr(
+        linters.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(returncode=1, stdout=raw),
+    )
+    native_findings = linters.discover_python_linter_findings(tmp_path, tmp_path / "log.txt")
+
+    assert [f.column for f in plugin_findings] == [1, 18]
+    assert [f.column for f in native_findings] == [1, 18]
+    assert [f.finding_id for f in plugin_findings] == [f.finding_id for f in native_findings]
+    assert len({f.finding_id for f in native_findings}) == 2
+    assert native_findings[0].finding_id == stable_finding_id(
+        str(tmp_path), "app.py", 2, "ruff-s311", msg, column=1
+    )
+    assert native_findings[1].finding_id == stable_finding_id(
+        str(tmp_path), "app.py", 2, "ruff-s311", msg, column=18
+    )
+    assert _ruff_dedupe_key(native_findings[0]) != _ruff_dedupe_key(native_findings[1])
+    assert _ruff_dedupe_key(plugin_findings[0]) == _ruff_dedupe_key(native_findings[0])
+    # Same position merges to native; distinct position survives.
+    assert _dedupe_identical_diagnostics(plugin_findings, native_findings) == []
+    assert _dedupe_identical_diagnostics([plugin_findings[1]], [native_findings[0]]) == [
+        plugin_findings[1]
+    ]
+
+
+def test_real_ruff_same_line_s311_positions_survive_and_merge_across_producers(tmp_path):
+    """Real ruff on `random.random(); random.random()` yields cols 1 and 18."""
+    _require_ruff()
+    from bluei.engine import linters
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.ruff]\nexclude = []\n[tool.ruff.lint]\nselect = ["S311"]\n'
+    )
+    (tmp_path / "app.py").write_text("import random\nrandom.random(); random.random()\n")
+
+    native = [
+        f for f in linters.discover_python_linter_findings(tmp_path, tmp_path / "native.log")
+        if f.rule == "ruff-s311"
+    ]
+    plugin = [
+        f for f in _load_plugin().discover(tmp_path, {"ruff_only": True})
+        if f.rule == "ruff-s311"
+    ]
+    py_merged = [
+        f for f in discover_findings(
+            tmp_path,
+            log_file=tmp_path / "py.log",
+            docs_index_file=tmp_path / "docs.json",
+            outcomes={},
+            discovery_scope="python",
+        )
+        if f.rule == "ruff-s311"
+    ]
+    repo_merged = [
+        f for f in discover_findings(
+            tmp_path,
+            log_file=tmp_path / "repo.log",
+            docs_index_file=tmp_path / "docs.json",
+            outcomes={},
+        )
+        if f.rule == "ruff-s311"
+    ]
+
+    for label, group in [
+        ("native", native),
+        ("plugin", plugin),
+        ("python-scope", py_merged),
+        ("repo-scope", repo_merged),
+    ]:
+        assert [f.column for f in group] == [1, 18], label
+        assert len({f.finding_id for f in group}) == 2, label
+    assert [f.finding_id for f in py_merged] == [f.finding_id for f in native]
+    assert [f.finding_id for f in repo_merged] == [f.finding_id for f in native]
+    assert [f.finding_id for f in plugin] == [f.finding_id for f in native]
+    # Native producer wins cross-producer merge (native leaves discovered_at=None).
+    assert all(f.discovered_at is None for f in py_merged)
+    assert all(f.discovered_at is None for f in repo_merged)
+
+
+def test_real_ruff_e702_semicolon_positions_survive(tmp_path):
+    """Real ruff emits one E702 per semicolon (2 for 3 statements, 3 for 4)."""
+    _require_ruff()
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.ruff]\nexclude = []\n[tool.ruff.lint]\nselect = ["E702"]\n'
+    )
+    (tmp_path / "three.py").write_text("do_one(); do_two(); do_three()\n")
+    (tmp_path / "four.py").write_text("do_one(); do_two(); do_three(); do_four()\n")
+
+    plugin = [
+        f for f in _load_plugin().discover(tmp_path, {"ruff_only": True})
+        if f.rule == "ruff-e702"
+    ]
+    merged = [
+        f for f in discover_findings(
+            tmp_path,
+            log_file=tmp_path / "scan.log",
+            docs_index_file=tmp_path / "docs.json",
+            outcomes={},
+            discovery_scope="python",
+        )
+        if f.rule == "ruff-e702"
+    ]
+
+    for group in (plugin, merged):
+        three = [f for f in group if f.path == "three.py"]
+        four = [f for f in group if f.path == "four.py"]
+        assert [f.column for f in three] == [9, 19]
+        assert len({f.finding_id for f in three}) == 2
+        assert [f.column for f in four] == [9, 19, 31]
+        assert len({f.finding_id for f in four}) == 3
+
+
+def test_non_ruff_plugin_finding_id_unchanged(tmp_path):
+    """Non-Ruff plugin IDs stay byte-identical to the 5-field SHA-256."""
+    import hashlib
+    from plugins.markdown.plugin import Plugin as MarkdownPlugin
+
+    md_raw = json.dumps([
+        {
+            "fileName": "README.md",
+            "lineNumber": 3,
+            "ruleNames": ["MD009"],
+            "ruleDescription": "Trailing spaces",
+        }
+    ])
+    md_findings = MarkdownPlugin().parse_output(md_raw, tmp_path)
+    assert len(md_findings) == 1
+    assert md_findings[0].column is None
+    expected_md = hashlib.sha256(
+        f"{tmp_path}|README.md|3|md-MD009|Trailing spaces".encode("utf-8")
+    ).hexdigest()
+    assert md_findings[0].finding_id == expected_md
+
+    # Python plugin's internal text-scan rules also keep the 5-field hash.
+    (tmp_path / "setup.py").write_text("")
+    (tmp_path / "bare.py").write_text("try:\n    pass\nexcept:\n    pass\n")
+    text_findings = [
+        f for f in _load_plugin()._text_scan(tmp_path) if f.rule == "broad-except"
+    ]
+    assert len(text_findings) == 1
+    assert text_findings[0].column is None
+    expected_py_text = hashlib.sha256(
+        f"{tmp_path}|bare.py|3|broad-except|except:".encode("utf-8")
+    ).hexdigest()
+    assert text_findings[0].finding_id == expected_py_text

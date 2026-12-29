@@ -166,6 +166,25 @@ class TestDiscoverPythonLinterFindings:
         assert len(discover_python_linter_findings(tmp_path, _log(tmp_path))) == 1
 
     @patch("bluei.engine.linters.subprocess.run")
+    def test_same_line_distinct_columns_preserved_and_invalid_skipped(self, mr, tmp_path):
+        (tmp_path / PY).write_text("import random\nrandom.random(); random.random()\n")
+        p = str(tmp_path / PY)
+        msg = "non-crypto random"
+        items = [
+            {"code": "S311", "message": msg, "location": {"row": 2, "column": 1}, "filename": p},
+            {"code": "S311", "message": msg, "location": {"row": 2, "column": 18}, "filename": p},
+            {"code": "S311", "message": msg, "location": {"row": 2, "column": 1}, "filename": p},
+            {"code": "S311", "message": msg, "location": {"row": 3, "column": True}, "filename": p},
+            {"code": "S311", "message": msg, "location": {"row": 4, "column": -1}, "filename": p},
+            {"code": "S311", "message": msg, "location": {"row": 5, "column": "bad"}, "filename": p},
+            {"code": "S311", "message": msg, "location": {"row": 6, "column": 0}, "filename": p},
+        ]
+        mr.side_effect = _ruff_se(items)
+        found = discover_python_linter_findings(tmp_path, _log(tmp_path))
+        assert [(f.line, f.column) for f in found] == [(2, 1), (2, 18), (6, None)]
+        assert len({f.finding_id for f in found}) == 3
+
+    @patch("bluei.engine.linters.subprocess.run")
     def test_out_of_tree_path(self, mr, tmp_path):
         (tmp_path / PY).write_text("x=1")
         mr.side_effect = _ruff_se([_ruff("B007", 3, "/other/path.py")])
