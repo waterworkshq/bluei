@@ -926,9 +926,10 @@ set, so a queue held at `open_issues_cap` admits new work on the next run; a
 discard frees nothing but makes the finding re-attemptable.
 
 **Ledger:** every decision (`apply-started`, `apply-failed`, `applied`,
-`github-annotation-failed`, `discarded`) is appended to
-`retained_patch_events.jsonl` under the repository state directory; a dry run
-writes nothing.
+`github-annotation-failed`, `discard-started`, `discarded`) is appended to
+`retained_patch_events.jsonl` under the repository state directory — intent
+first, the completed decision only once it is persisted; a dry run writes
+nothing.
 
 **Exit codes:**
 

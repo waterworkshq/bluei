@@ -441,68 +441,75 @@ def apply_retained(*, repo_path: Path, repo_config, repo_name: str, state_dir: P
         except (CheckpointError, OSError, ValueError, subprocess.SubprocessError) as exc:
             raise PatchRefusal(f"checkpoint unavailable: {exc}") from exc
         restored = False
-
-        def _restore_and_release() -> None:
-            nonlocal restored
-            restore_checkpoint(checkpoint)
-            restored = True
-            discard_checkpoint(checkpoint)
-
         try:
-            baseline, gate = prepare_baseline(
-                worktree_path=repo_path, source_repo=repo_path, checks=checks,
-                repo_baseline_results={},
-                allow_unchanged_baseline_failures=policy["allow_unchanged_baseline_failures"],
-                log_file=log_file,
-            )
-            if not gate.get("passed") or not gate.get("qualified"):
-                raise PatchRefusal(f"baseline unqualified: {gate.get('message', '')}")
-            _record("apply-started")
-            _git(repo_path, "apply", "--index", "--binary", "--whitespace=nowarn", "-", input_bytes=patch_bytes)
-            if any(line.startswith(b"??") for line in
-                   _git(repo_path, "status", "--porcelain=v1", "--untracked-files=all").stdout.splitlines()):
-                raise PatchRefusal("applied patch left files outside the index")
-            max_files, max_loc = _scope_limits(repo_config)
-            verdict = validate_candidate(
-                worktree_path=repo_path, source_repo=repo_path, candidate_base=base,
-                findings=findings, checks=checks, baseline_results=baseline,
-                max_files_changed=max_files, max_loc_diff=max_loc, log_file=log_file,
-                docs_index_file=docs_index_file, **policy,
-            )
-            if not verdict.get("passed") or not verdict.get("qualified"):
-                raise PatchRefusal(f"applied candidate not accepted: {verdict.get('message', '')}")
-        except BaseException as exc:
-            # Includes KeyboardInterrupt/SystemExit: restore unless already
-            # restored or the failed restore retained its backup. A restore
-            # that fails is still recorded, with the backup left in place.
-            restore_error = None
-            if not restored and not checkpoint.retained:
-                try:
-                    _restore_and_release()
-                except BaseException as restore_exc:
-                    restore_error = f"{type(restore_exc).__name__}: {restore_exc}"
-            reason = exc.reason if isinstance(exc, PatchRefusal) else f"{type(exc).__name__}: {exc}"
-            _record("apply-failed", reason=reason, restored=restored or not checkpoint.retained,
-                    restore_error=restore_error, backup_dir=str(checkpoint.backup_dir) if restore_error else None)
-            if restore_error is not None:
-                raise PatchOperationError(
-                    f"apply failed ({reason}) and the checkout could not be restored; "
-                    f"backup kept at {checkpoint.backup_dir}: {restore_error}"
-                ) from exc
-            if isinstance(exc, PatchRefusal):
+            try:
+                baseline, gate = prepare_baseline(
+                    worktree_path=repo_path, source_repo=repo_path, checks=checks,
+                    repo_baseline_results={},
+                    allow_unchanged_baseline_failures=policy["allow_unchanged_baseline_failures"],
+                    log_file=log_file,
+                )
+                if not gate.get("passed") or not gate.get("qualified"):
+                    raise PatchRefusal(f"baseline unqualified: {gate.get('message', '')}")
+                _record("apply-started")
+                _git(repo_path, "apply", "--index", "--binary", "--whitespace=nowarn", "-", input_bytes=patch_bytes)
+                if any(line.startswith(b"??") for line in
+                       _git(repo_path, "status", "--porcelain=v1", "--untracked-files=all").stdout.splitlines()):
+                    raise PatchRefusal("applied patch left files outside the index")
+                max_files, max_loc = _scope_limits(repo_config)
+                verdict = validate_candidate(
+                    worktree_path=repo_path, source_repo=repo_path, candidate_base=base,
+                    findings=findings, checks=checks, baseline_results=baseline,
+                    max_files_changed=max_files, max_loc_diff=max_loc, log_file=log_file,
+                    docs_index_file=docs_index_file, **policy,
+                )
+                if not verdict.get("passed") or not verdict.get("qualified"):
+                    raise PatchRefusal(f"applied candidate not accepted: {verdict.get('message', '')}")
+            except BaseException as exc:
+                # Includes KeyboardInterrupt/SystemExit: restore unless already
+                # restored or a failed restore kept its backup. Restore and
+                # cleanup are reported separately — a restored checkout whose
+                # backup could not be removed is not a failed restore.
+                restore_error = cleanup_error = None
+                if not restored and not checkpoint.retained:
+                    try:
+                        restore_checkpoint(checkpoint)
+                        restored = True
+                    except BaseException as restore_exc:
+                        restore_error = f"{type(restore_exc).__name__}: {restore_exc}"
+                    if restored:
+                        try:
+                            discard_checkpoint(checkpoint)
+                        except OSError as cleanup_exc:
+                            cleanup_error = f"{type(cleanup_exc).__name__}: {cleanup_exc}"
+                reason = exc.reason if isinstance(exc, PatchRefusal) else f"{type(exc).__name__}: {exc}"
+                _record("apply-failed", reason=reason, restored=restored or not checkpoint.retained,
+                        restore_error=restore_error, cleanup_error=cleanup_error,
+                        backup_dir=str(checkpoint.backup_dir) if (restore_error or cleanup_error) else None)
+                if restore_error is not None:
+                    raise PatchOperationError(
+                        f"apply failed ({reason}) and the checkout could not be restored; "
+                        f"backup kept at {checkpoint.backup_dir}: {restore_error}"
+                    ) from exc
+                if cleanup_error is not None:
+                    raise PatchOperationError(
+                        f"apply failed ({reason}) and the checkout was restored, but the checkpoint "
+                        f"cleanup failed; stop before further work, backup kept at {checkpoint.backup_dir}: {cleanup_error}"
+                    ) from exc
+                if isinstance(exc, PatchRefusal):
+                    raise
+                if isinstance(exc, Exception):
+                    raise PatchOperationError(f"apply failed and the checkout was restored: {reason}") from exc
                 raise
-            if isinstance(exc, Exception):
-                raise PatchOperationError(f"apply failed and the checkout was restored: {reason}") from exc
-            raise
-        try:
-            discard_checkpoint(checkpoint)
-        except OSError as exc:
-            raise CheckpointError(
-                f"applied and verified, but checkpoint cleanup failed; stop: {checkpoint.backup_dir}"
-            ) from exc
+            try:
+                discard_checkpoint(checkpoint)
+            except OSError as exc:
+                raise CheckpointError(
+                    f"applied and verified, but checkpoint cleanup failed; stop: {checkpoint.backup_dir}"
+                ) from exc
         finally:
             # Release the pinned git directory descriptor on every path,
-            # including a refused baseline or a restore that kept its backup.
+            # including a refusal before any restore and a failed restore.
             if checkpoint.git_dir_fd is not None:
                 os.close(checkpoint.git_dir_fd)
                 checkpoint.git_dir_fd = None
@@ -564,7 +571,10 @@ def discard_retained(*, state_dir: Path, issues_file: Path, issues_data: Dict[st
         return {**summary, "discarded": False}
 
     def _discard() -> Dict[str, Any]:
-        append_event(state_dir, {"event": "discarded", **{k: v for k, v in summary.items() if k != "dry_run"}})
+        decision = {k: v for k, v in summary.items() if k != "dry_run"}
+        # Write-ahead: the intent is on the ledger before the issues change,
+        # and the completed decision only after it is persisted.
+        append_event(state_dir, {"event": "discard-started", **decision})
         for issue in issues:
             record = {
                 "patch": pointer(issue), "patch_name": patch_name,
@@ -580,6 +590,7 @@ def discard_retained(*, state_dir: Path, issues_file: Path, issues_data: Dict[st
                 "retained patch discarded by operator" + (f": {summary['reason']}" if summary["reason"] else ""),
             )
         save_issues(issues_file, issues_data)
+        append_event(state_dir, {"event": "discarded", **decision})
         return {**summary, "discarded": True}
 
     if workspace is not None and repo_name:

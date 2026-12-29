@@ -330,6 +330,31 @@ class TestApply:
         assert "CheckpointRestoreError" in events[-1]["restore_error"]
         assert events[-1]["backup_dir"]
 
+    def test_restored_checkout_with_failed_cleanup_is_reported_as_such(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        import bluei.engine.worktree_checkpoint as wc
+
+        repo, state_dir, issues_file, data, checks, patch, base = _pending(tmp_path)
+
+        def flaky_discard(checkpoint):
+            raise OSError("backup dir busy")
+
+        monkeypatch.setattr(wc, "discard_checkpoint", flaky_discard)
+        monkeypatch.setattr(acceptance, "verify_fix_closed",
+                            lambda *a, **k: SimpleNamespace(is_closed=False))
+        with pytest.raises(rp.PatchOperationError, match="was restored, but the checkpoint cleanup failed"):
+            _apply(repo, state_dir, issues_file, data, checks, tmp_path)
+        events = _events(state_dir)
+        assert events[-1]["event"] == "apply-failed"
+        assert events[-1]["restored"] is True
+        assert events[-1]["restore_error"] is None
+        assert "OSError" in events[-1]["cleanup_error"]
+        assert events[-1]["backup_dir"]
+        # The checkout itself is back to the pristine base.
+        assert (repo / "app.py").read_text() == "value = 1\n"
+        assert _git(repo, "status", "--porcelain").stdout == b""
+
 
 class TestApplyRefusals:
     @pytest.mark.parametrize("drift", ["patch-bytes", "head", "dirty", "checks", "provenance",
@@ -470,9 +495,30 @@ class TestDiscard:
             assert issue["discarded_fix_patches"][0]["reason"] == "wrong target"
             assert issue["status_detail"] == "retained patch discarded by operator: wrong target"
         assert patch.exists()
-        assert [e["event"] for e in _events(state_dir)] == ["discarded"]
+        assert [e["event"] for e in _events(state_dir)] == ["discard-started", "discarded"]
         with pytest.raises(rp.PatchRefusal, match="no pending patch"):
             _discard(False)
+
+    def test_discard_persistence_failure_leaves_the_pointer_and_an_honest_ledger(self, tmp_path, monkeypatch):
+        repo, state_dir, issues_file, data, checks, patch, base = _pending(tmp_path)
+        import bluei.engine.state as state_module
+
+        def boom(*args, **kwargs):
+            raise OSError("issues.json unreadable")
+
+        monkeypatch.setattr(state_module, "save_issues", boom)
+        with pytest.raises(OSError):
+            rp.discard_retained(
+                state_dir=state_dir, issues_file=issues_file, issues_data=data,
+                selector="f0", reason=" persistence", dry_run=False,
+            )
+        # Nothing was persisted: the issue on disk still points at the patch,
+        # and the ledger shows intent without a completed decision.
+        from bluei.engine.state import load_issues
+
+        issue = load_issues(issues_file)["issues"][0]
+        assert issue["verified_fix_patch"] == str(patch)
+        assert [e["event"] for e in _events(state_dir)] == ["discard-started"]
 
 
 class TestLock:
