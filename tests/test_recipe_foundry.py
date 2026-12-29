@@ -199,6 +199,52 @@ class TestProposeRecipe:
         assert proposal.source_bundle_id == "gb-ruff-b904"
 
 
+def test_retained_bound_artifact_error_does_not_abort_loop(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import bluei.tools.foundry.pipeline as pipe
+    from bluei.engine import retained_recipe as rr
+
+    bundle = SimpleNamespace(
+        rule="ruff-b904", asset_ref="pattern:shared-1", id="gb-ev1",
+        before="before-code", after="after-code",
+    )
+    retained = {
+        "shared_asset_ref": "pattern:shared-1", "evidence_id": "ev1",
+        "before": "before-code", "after": "after-code", "rule": "ruff-b904",
+        "local_asset_ref": "pattern:p1", "repo_id": "repo-r",
+    }
+    patterns = [_make_pattern(pattern_id="p1"), _make_pattern(pattern_id="p1")]
+    proposal = SimpleNamespace(
+        detector_passed=True, parsed=SimpleNamespace(id="foundry-ruff-b904"),
+        recipe_yaml="id: foundry-ruff-b904\n", source_pattern_id="p1",
+        source_bundle_id="gb-ev1",
+    )
+    monkeypatch.setattr(pipe, "propose_recipe", lambda *a, **k: proposal)
+    calls = []
+
+    def fake_bound(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise ValueError("stale evidence")
+        return ({"x": 1}, SimpleNamespace(), b"artifact")
+
+    monkeypatch.setattr(rr, "bound_artifact", fake_bound)
+    monkeypatch.setattr(
+        rr, "latest",
+        lambda trail, ref: {"decision": "other", "evidence_snapshot": {}},
+    )
+    state_dir = tmp_path / "ws" / "repos" / "r" / "state"
+    state_dir.mkdir(parents=True)
+    summary = pipe.run_foundry(
+        patterns, [bundle], llm_callback=lambda prompt: "",
+        staged_dir=tmp_path / "staged", config={},
+        approval_records_path=rr.trail_path(state_dir),
+        retained=retained, repo_path=tmp_path, checks=[["true"]],
+    )
+    assert len(calls) == 2
+    assert summary.rejected == 2
+
+
 class TestRunFoundryGateOpen:
     def test_writes_yaml_and_auto_promote(self, tmp_path):
         pattern = _make_pattern()
@@ -245,7 +291,7 @@ class TestRunFoundryGateOpen:
 
 
 class TestRunFoundryGateClosed:
-    def test_queues_pending_with_cached_yaml(self, tmp_path):
+    def test_gate_closed_seed_without_registered_evidence_is_not_queued(self, tmp_path):
         pattern = _make_pattern()
         cb = lambda prompt: _fenced(GOOD_YAML)  # noqa: E731
         staged = tmp_path / "staged"
@@ -269,20 +315,12 @@ class TestRunFoundryGateClosed:
                 approval_records_path=approvals,
             )
 
-        assert summary.queued_pending == 1
+        assert summary.rejected == 1
+        assert summary.queued_pending == 0
         assert summary.written == 0
         assert summary.auto_promoted == 0
-
-        assert not staged.exists() or not list(staged.glob("*.yaml"))
-
-        records = list(read_jsonl(approvals))
-        assert len(records) == 1
-        rec = records[0]
-        assert rec["decision"] == "pending_approval"
-        snap = rec["evidence_snapshot"]
-        assert snap["recipe_id"] == "foundry-ruff-b904"
-        assert "id: foundry-ruff-b904" in snap["proposed_recipe_yaml"]
-        assert snap["source_pattern_id"] == "seed-ruff-b904"
+        assert not list(staged.glob("*.yaml"))
+        assert not approvals.exists()
 
 
 class TestRunFoundryDefaultGateOpen:
@@ -361,9 +399,7 @@ class TestRunFoundryPausedHold:
         assert not staged.exists() or not list(staged.glob("*.yaml"))
         assert list(read_jsonl(approvals)) == []
 
-    def test_audit_only_still_behaves_gate_closed(self, tmp_path):
-        # Pin: audit_only forces gate-closed (queues pending) — paused is
-        # strictly stronger (writes and queues nothing).
+    def test_audit_only_holds_unbound_seed_even_with_explicit_gate_open(self, tmp_path):
         pattern = _make_pattern()
         cb = lambda prompt: _fenced(GOOD_YAML)  # noqa: E731
         staged = tmp_path / "staged"
@@ -393,12 +429,11 @@ class TestRunFoundryPausedHold:
                 approval_records_path=approvals,
             )
 
-        assert summary.queued_pending == 1
+        assert summary.rejected == 1
+        assert summary.queued_pending == 0
         assert summary.held_paused == 0
         assert summary.written == 0
-        records = list(read_jsonl(approvals))
-        assert len(records) == 1
-        assert records[0]["decision"] == "pending_approval"
+        assert not approvals.exists()
 
 
 class TestRunFoundryRejections:

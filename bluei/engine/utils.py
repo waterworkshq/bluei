@@ -57,13 +57,15 @@ _LESSON_DECAY_WARN_DAYS: int = 30
 _MAX_LESSON_ENTRIES: int = 500
 
 
-def run_capture(cmd: list[str], cwd: Path, timeout: int = 60) -> Tuple[int, str]:
+def run_capture(cmd: list[str], cwd: Path, timeout: int = 60, env: Optional[Dict[str, str]] = None) -> Tuple[int, str]:
     kwargs = {
         "cwd": str(cwd),
         "text": True,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.STDOUT,
     }
+    if env is not None:
+        kwargs["env"] = env
     if timeout > 0:
         kwargs["timeout"] = timeout
     res = subprocess.run(cmd, **kwargs)
