@@ -3,17 +3,23 @@
 Detects inconsistencies left by crashes across multi-artifact writes
 (published patches, campaign.json, and events.jsonl):
 
-- Patch files under ``patches/`` not referenced by any saved fixed finding.
-- Torn or invalid lines in ``events.jsonl`` (counted and warned, never
-  silently dropped or rewritten).
+- Patch files under ``patches/`` not referenced by any ``finding.fixed`` event
+  for a phase with saved ``findings_fixed > 0`` (including symlinks and a
+  non-directory or dangling ``patches/`` path).
+- Missing or invalid ``patch`` references on ``finding.fixed`` events for
+  phases with saved ``findings_fixed > 0`` (empty/non-string, missing,
+  non-regular, or resolving outside ``patches/``).
+- Torn or invalid lines in ``events.jsonl`` (split on ``\\n`` only; counted
+  and warned, never silently dropped or rewritten).
 - Phases recorded fixed or completed in ``campaign.json`` whose
   corresponding ``finding.fixed`` / ``phase.completed`` events are missing.
+- Phases whose observed ``finding.fixed`` events exceed ``phase.findings_fixed``.
 
 Reconciliation fails closed and is reversible: orphan patches are reported
 (never deleted or moved), missing events are never invented, the campaign
-record stays authoritative, and a ``recovery.identified`` event is appended
-when inconsistencies are detected (deduplicated against the latest recorded
-``recovery.identified`` payload).
+record stays authoritative, and when ``record_event=True`` a
+``recovery.identified`` event is appended when inconsistencies are detected
+(deduplicated against the latest recorded ``recovery.identified`` payload).
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict
@@ -53,46 +60,58 @@ class MissingPhaseEvent:
 
 
 @dataclass(frozen=True)
+class ExcessFindingFixedEvent:
+    """A phase with more finding.fixed events than recorded in campaign.json."""
+
+    phase_id: str
+    expected: int
+    observed: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "phase_id": self.phase_id,
+            "expected": self.expected,
+            "observed": self.observed,
+        }
+
+
+@dataclass(frozen=True)
 class RecoveryReport:
     """Findings from reconciling one persisted campaign directory."""
 
     campaign_id: str
     orphan_patches: tuple[str, ...] = ()
+    missing_patches: tuple[str, ...] = ()
     torn_event_lines: int = 0
     torn_event_line_numbers: tuple[int, ...] = ()
     missing_phase_events: tuple[MissingPhaseEvent, ...] = ()
+    excess_finding_fixed_events: tuple[ExcessFindingFixedEvent, ...] = ()
 
     @property
     def has_inconsistencies(self) -> bool:
         return bool(
             self.orphan_patches
+            or self.missing_patches
             or self.torn_event_lines
             or self.missing_phase_events
+            or self.excess_finding_fixed_events
         )
 
     @property
     def is_clean(self) -> bool:
         return not self.has_inconsistencies
 
-    def to_dict(self) -> Dict[str, Any]:
+    def event_payload(self) -> Dict[str, Any]:
         return {
-            "campaign_id": self.campaign_id,
-            "clean": self.is_clean,
             "orphan_patches": list(self.orphan_patches),
+            "missing_patches": list(self.missing_patches),
             "torn_event_lines": self.torn_event_lines,
             "torn_event_line_numbers": list(self.torn_event_line_numbers),
             "missing_phase_events": [
                 item.to_dict() for item in self.missing_phase_events
             ],
-        }
-
-    def event_payload(self) -> Dict[str, Any]:
-        return {
-            "orphan_patches": list(self.orphan_patches),
-            "torn_event_lines": self.torn_event_lines,
-            "torn_event_line_numbers": list(self.torn_event_line_numbers),
-            "missing_phase_events": [
-                item.to_dict() for item in self.missing_phase_events
+            "excess_finding_fixed_events": [
+                item.to_dict() for item in self.excess_finding_fixed_events
             ],
         }
 
@@ -102,10 +121,16 @@ class RecoveryReport:
         parts: list[str] = []
         if self.orphan_patches:
             parts.append(f"{len(self.orphan_patches)} orphan patch(es)")
+        if self.missing_patches:
+            parts.append(f"{len(self.missing_patches)} missing patch(es)")
         if self.torn_event_lines:
             parts.append(f"{self.torn_event_lines} torn event line(s)")
         if self.missing_phase_events:
             parts.append(f"{len(self.missing_phase_events)} missing phase event(s)")
+        if self.excess_finding_fixed_events:
+            parts.append(
+                f"{len(self.excess_finding_fixed_events)} excess finding.fixed event(s)"
+            )
         return ", ".join(parts)
 
     def format_lines(self) -> list[str]:
@@ -114,6 +139,8 @@ class RecoveryReport:
         lines = [f"Recovery: inconsistencies found ({self.summary()})"]
         for patch in self.orphan_patches:
             lines.append(f"  - orphan patch: {patch}")
+        for patch in self.missing_patches:
+            lines.append(f"  - missing patch: {patch}")
         if self.torn_event_lines:
             line_refs = ", ".join(str(num) for num in self.torn_event_line_numbers)
             lines.append(
@@ -126,7 +153,23 @@ class RecoveryReport:
                 f"{missing.event} (observed {missing.observed}, "
                 f"expected {missing.expected})"
             )
+        for excess in self.excess_finding_fixed_events:
+            lines.append(
+                f"  - excess event: phase {excess.phase_id} has excess "
+                f"finding.fixed (observed {excess.observed}, "
+                f"expected {excess.expected})"
+            )
         return lines
+
+
+class CampaignRecoveryError(RuntimeError):
+    """Raised when campaign startup reconciliation finds inconsistencies."""
+
+    def __init__(self, report: RecoveryReport):
+        self.report = report
+        super().__init__(
+            f"refusing to run campaign '{report.campaign_id}': {report.summary()}"
+        )
 
 
 def _read_events(
@@ -136,16 +179,18 @@ def _read_events(
 
     Mirrors ``bluei.engine.governance._read_trail``: blank lines are ignored,
     unreadable or non-dict lines are counted instead of silently dropped, and
-    the file is never rewritten. Reads raw bytes so a torn multibyte UTF-8
-    sequence is counted rather than raising. An OSError reading an existing
-    file propagates so reconciliation fails closed.
+    the file is never rewritten. Reads raw bytes and splits on ``b"\\n"`` only
+    so torn multibyte UTF-8 sequences are counted rather than raising and
+    embedded control characters do not fabricate line breaks. Uses
+    ``os.path.lexists`` so a dangling symlink propagates an ``OSError`` instead
+    of looking absent.
     """
-    if not events_file.exists():
+    if not os.path.lexists(events_file):
         return [], 0, ()
     raw = events_file.read_bytes()
     records: list[Dict[str, Any]] = []
     invalid_line_numbers: list[int] = []
-    for line_no, raw_line in enumerate(raw.splitlines(), start=1):
+    for line_no, raw_line in enumerate(raw.split(b"\n"), start=1):
         if not raw_line.strip():
             continue
         try:
@@ -173,40 +218,83 @@ def _find_orphan_patches(
     campaign_dir: Path,
     saved_fixed_phase_ids: set[str],
     events: list[Dict[str, Any]],
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
     patches_dir = campaign_dir / "patches"
-    if not patches_dir.exists():
-        return ()
+    patches_lexists = os.path.lexists(patches_dir)
+    patches_is_real_dir = (
+        patches_lexists and not patches_dir.is_symlink() and patches_dir.is_dir()
+    )
+    patches_root = patches_dir.resolve() if patches_is_real_dir else None
+
     referenced: set[Path] = set()
+    missing: list[str] = []
     for record in events:
         if record.get("event") != "finding.fixed":
             continue
         payload = record.get("payload")
         if not isinstance(payload, dict):
             continue
-        if payload.get("phase_id") not in saved_fixed_phase_ids:
+        phase_id = payload.get("phase_id")
+        if phase_id not in saved_fixed_phase_ids:
             continue
+        finding_id = payload.get("finding_id")
+        finding_label = (
+            finding_id if isinstance(finding_id, str) and finding_id else "unknown"
+        )
         patch_ref = payload.get("patch")
         if not isinstance(patch_ref, str) or not patch_ref:
+            missing.append(
+                f"{phase_id}/{finding_label}: missing or empty patch reference"
+            )
             continue
-        ref_path = Path(patch_ref)
-        if not ref_path.is_absolute():
-            ref_path = campaign_dir / ref_path
-        referenced.add(ref_path.resolve())
+        if not patches_is_real_dir or patches_root is None:
+            if patches_lexists:
+                missing.append(
+                    f"{patch_ref} (patches directory is not a regular directory)"
+                )
+            else:
+                missing.append(f"{patch_ref} (missing)")
+            continue
+        try:
+            ref_path = Path(patch_ref)
+            if not ref_path.is_absolute():
+                ref_path = campaign_dir / ref_path
+            resolved = ref_path.resolve()
+        except (OSError, ValueError):
+            missing.append(f"{patch_ref} (invalid patch path)")
+            continue
+        if not resolved.is_relative_to(patches_root):
+            missing.append(f"{patch_ref} (outside patches/)")
+            continue
+        try:
+            st = ref_path.lstat()
+        except FileNotFoundError:
+            missing.append(f"{patch_ref} (missing)")
+            continue
+        except (OSError, ValueError):
+            missing.append(f"{patch_ref} (unreadable)")
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            missing.append(f"{patch_ref} (not a regular file)")
+            continue
+        referenced.add(resolved)
 
     orphans: list[str] = []
-    for entry in sorted(patches_dir.rglob("*")):
-        if not (entry.is_file() or entry.is_symlink()):
-            continue
-        if entry.is_symlink() or entry.resolve() not in referenced:
-            orphans.append(entry.relative_to(campaign_dir).as_posix())
-    return tuple(orphans)
+    if patches_lexists and not patches_is_real_dir:
+        orphans.append(patches_dir.relative_to(campaign_dir).as_posix())
+    elif patches_is_real_dir:
+        for entry in sorted(patches_dir.rglob("*")):
+            if not (entry.is_file() or entry.is_symlink()):
+                continue
+            if entry.is_symlink() or entry.resolve() not in referenced:
+                orphans.append(entry.relative_to(campaign_dir).as_posix())
+    return tuple(orphans), tuple(missing)
 
 
 def _find_missing_phase_events(
     campaign: Any,
     events: list[Dict[str, Any]],
-) -> tuple[MissingPhaseEvent, ...]:
+) -> tuple[tuple[MissingPhaseEvent, ...], tuple[ExcessFindingFixedEvent, ...]]:
     fixed_counts: Dict[str, int] = {}
     completed_counts: Dict[str, int] = {}
     for record in events:
@@ -225,18 +313,26 @@ def _find_missing_phase_events(
             completed_counts[phase_id] = completed_counts.get(phase_id, 0) + 1
 
     missing: list[MissingPhaseEvent] = []
+    excess: list[ExcessFindingFixedEvent] = []
     for phase in campaign.phases:
-        if phase.findings_fixed > 0:
-            observed_fixed = fixed_counts.get(phase.phase_id, 0)
-            if observed_fixed < phase.findings_fixed:
-                missing.append(
-                    MissingPhaseEvent(
-                        phase_id=phase.phase_id,
-                        event="finding.fixed",
-                        expected=phase.findings_fixed,
-                        observed=observed_fixed,
-                    )
+        observed_fixed = fixed_counts.get(phase.phase_id, 0)
+        if phase.findings_fixed > 0 and observed_fixed < phase.findings_fixed:
+            missing.append(
+                MissingPhaseEvent(
+                    phase_id=phase.phase_id,
+                    event="finding.fixed",
+                    expected=phase.findings_fixed,
+                    observed=observed_fixed,
                 )
+            )
+        elif observed_fixed > phase.findings_fixed:
+            excess.append(
+                ExcessFindingFixedEvent(
+                    phase_id=phase.phase_id,
+                    expected=phase.findings_fixed,
+                    observed=observed_fixed,
+                )
+            )
         if phase.status == PhaseStatus.completed:
             observed_completed = completed_counts.get(phase.phase_id, 0)
             if observed_completed == 0:
@@ -248,7 +344,7 @@ def _find_missing_phase_events(
                         observed=0,
                     )
                 )
-    return tuple(missing)
+    return tuple(missing), tuple(excess)
 
 
 def _append_recovery_event(
@@ -297,12 +393,14 @@ def _append_recovery_event(
 def reconcile_campaign(
     store: CampaignStateManager,
     campaign_id: str,
+    record_event: bool = True,
 ) -> RecoveryReport:
     """Inspect persisted artifacts for a campaign and report inconsistencies.
 
     Leaves patch files, torn event lines, and ``campaign.json`` intact. When
-    any inconsistency is found, appends a ``recovery.identified`` event
-    (unless the latest ``recovery.identified`` event already matches).
+    ``record_event`` is True and any inconsistency is found, appends a
+    ``recovery.identified`` event (unless the latest ``recovery.identified``
+    event already matches).
     """
     campaign = store.load(campaign_id)
     campaign_dir = store.campaigns_dir / campaign_id
@@ -311,18 +409,22 @@ def reconcile_campaign(
     saved_fixed_phase_ids = {
         phase.phase_id for phase in campaign.phases if phase.findings_fixed > 0
     }
-    orphan_patches = _find_orphan_patches(
+    orphan_patches, missing_patches = _find_orphan_patches(
         campaign_dir, saved_fixed_phase_ids, events
     )
-    missing_phase_events = _find_missing_phase_events(campaign, events)
+    missing_phase_events, excess_finding_fixed_events = _find_missing_phase_events(
+        campaign, events
+    )
     report = RecoveryReport(
         campaign_id=campaign_id,
         orphan_patches=orphan_patches,
+        missing_patches=missing_patches,
         torn_event_lines=torn_count,
         torn_event_line_numbers=torn_line_numbers,
         missing_phase_events=missing_phase_events,
+        excess_finding_fixed_events=excess_finding_fixed_events,
     )
-    if report.has_inconsistencies:
+    if report.has_inconsistencies and record_event:
         _append_recovery_event(
             store, campaign_id, events_file, events, report.event_payload()
         )
