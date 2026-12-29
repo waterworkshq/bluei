@@ -1074,8 +1074,21 @@ bluei report <project-name> [options]
 | `--format <fmt>` | string | `pdf` | Output format: `pdf`, `text`, `json`, `html`, `whatsapp` |
 | `--output, -o <path>` | string | — | Output file path |
 | `--days <n>` | int | `30` | Days of history |
+| `--funnel` | flag | off | Print the read-only outcome funnel from existing repo state (`text` table by default, `json` with `--format json`) |
 
 > Additional flags are passed through to the engine.
+
+**Outcome funnel (`--funnel`):**
+
+`bluei report <project> --funnel` joins the existing per-repository state files
+(`findings.jsonl`, `issues.json`, `state.json`, `retained_patch_events.jsonl`)
+into ordered counts for `discovered`, `admitted`, `attempted`, `verified`,
+`applied`, `discarded`, `resolved`, `needs_human`, and `published`, plus
+conversion ratios between adjacent stages (`None` where the preceding count is
+zero), per-rule counts for attempted/verified/applied/discarded/resolved, and
+the presence/record count of each source file. It is read-only: missing files
+and ledgers contribute zeros and are reported as missing. `--format json` emits
+the dict.
 
 **Examples:**
 
@@ -1084,6 +1097,8 @@ bluei report my-app                            # PDF (default)
 bluei report my-app --format html              # HTML dashboard
 bluei report my-app --format json -o data.json # JSON export
 bluei report my-app --format text --days 7     # Last 7 days
+bluei report my-app --funnel                   # Read-only outcome funnel table
+bluei report my-app --funnel --format json     # Funnel as JSON
 ```
 
 **Exit codes:** `0` (success), `1` (error or missing project name)
