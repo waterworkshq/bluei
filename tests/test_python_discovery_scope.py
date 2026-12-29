@@ -610,7 +610,7 @@ def test_python_scope_clean_tool_run_emits_no_regex_findings(tmp_path):
 
 
 @needs_ruff
-def test_python_scope_identical_f821_ids_are_deduplicated(tmp_path):
+def test_python_scope_keeps_all_three_f821_diagnostics_on_one_line(tmp_path):
     (tmp_path / "setup.py").write_text("")
     (tmp_path / "app.py").write_text("value = ghost + ghost + other\n")
     findings = discover_findings(tmp_path, log_file=tmp_path / "scan.log", outcomes={}, discovery_scope="python")
