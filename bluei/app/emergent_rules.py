@@ -992,6 +992,7 @@ def _measure_structural_fps(rule: EmergentRule) -> Optional[int]:
             count += int(matched)
             continue
         matched = False
+        unscorable = False
         for subtree in _iter_structural_subtrees(tree):
             try:
                 snippet_src = ast.get_source_segment(example, subtree) or ""
@@ -1001,12 +1002,16 @@ def _measure_structural_fps(rule: EmergentRule) -> Optional[int]:
                 continue
             hit = _matches(snippet_src)
             if hit is None:
-                return None
-            if hit:
+                unscorable = True
+            elif hit:
+                # A definite match anywhere makes the example a false
+                # positive even if another subtree could not be scored.
                 matched = True
                 break
         if matched:
             count += 1
+        elif unscorable:
+            return None
     return count
 
 

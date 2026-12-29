@@ -1568,6 +1568,27 @@ class TestNegativeCorpusRateStructural:
         assert result["status"] == "tentative"
         assert result["false_positive_rate"] is None
 
+    def test_structural_definite_match_wins_over_unscorable_sibling_subtree(
+        self, monkeypatch
+    ):
+        """An unscorable subtree must not hide a definite match later in the
+        same negative: the example is a false positive, not 'no evidence'."""
+        from bluei.app import emergent_rules as er
+
+        rule = self._structural_rule(
+            negative_examples=['value = compute(1)\nraise ValueError("x")']
+        )
+        real_hash = er.compute_structural_hash
+
+        def flaky_hash(snippet, language):
+            if "compute(1)" in snippet:
+                raise RecursionError("too deep")
+            return real_hash(snippet, language)
+
+        monkeypatch.setattr(er, "compute_structural_hash", flaky_hash)
+        assert er._measure_structural_fps(rule) == 1
+        assert _negative_corpus_rate(rule) == 1.0
+
     def test_text_and_regex_rates_unchanged(self):
         text_rule = EmergentRule(
             rule_id="er-text-rate",
