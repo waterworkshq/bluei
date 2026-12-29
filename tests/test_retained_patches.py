@@ -145,22 +145,32 @@ class TestProvenance:
 PATCHED = "value = 2\n"
 
 
-def _pending(tmp_path, *, checks=None, members=1, extra=None):
-    """A clean checkout at ``base`` plus a retained patch for it on ``members`` issues."""
+def _pending(tmp_path, *, checks=None, members=1, extra=None, batch_root=None):
+    """A clean checkout at ``base`` plus a retained patch for it on ``members`` issues.
+
+    With ``batch_root`` the patch is retained the way the batch lane retains
+    it by default — next to the batch state file, outside repository state —
+    and recorded by absolute path.
+    """
     from bluei.engine.state import save_issues
 
     repo = _repo(tmp_path)
     state_dir = tmp_path / "state"
     base = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
-    patch = _retain(repo, state_dir, identity="f1", extra=extra)
+    if batch_root is None:
+        patch = _retain(repo, state_dir, identity="f1", extra=extra)
+    else:
+        patch = _retain(repo, batch_root / "batch-patches", identity="f1", prefix="batch-fix", extra=extra)
     _git(repo, "reset", "-q", "--hard")  # tree and index back to the pristine base
     for rel in extra or {}:
         (repo / rel).unlink(missing_ok=True)  # reset --hard already drops staged adds
     assert _git(repo, "status", "--porcelain", "--untracked-files=all").stdout == b""
     checks = checks if checks is not None else _checks()
     provenance = rp.build_provenance(
-        patch_path=patch, state_dir=state_dir, base=base, checks=checks,
-        prefix="local-fix", finding_ids=[f"f{i}" for i in range(members)],
+        patch_path=patch, state_dir=None if batch_root is not None else state_dir,
+        base=base, checks=checks,
+        prefix="batch-fix" if batch_root is not None else "local-fix",
+        finding_ids=[f"f{i}" for i in range(members)],
         issue_ids=[f"ISS-{i}" for i in range(members)],
     )
     issues = [
@@ -245,6 +255,52 @@ class TestApply:
         issues = load_issues(issues_file)["issues"]
         assert all(issue["status"] == "resolved_verified" for issue in issues)
         assert all("verified_fix_patch" not in issue for issue in issues)
+
+    def test_batch_patch_outside_repository_state_applies_from_a_trusted_root(self, tmp_path, monkeypatch):
+        """Default batch patches live next to the batch state file, not under
+        repository state; apply accepts them only under the workspace (or the
+        engine's default batch directory) and refuses them anywhere else."""
+        monkeypatch.setattr(acceptance, "verify_fix_closed", _closed)
+        repo, state_dir, issues_file, data, checks, patch, base = _pending(
+            tmp_path, members=2, batch_root=tmp_path / "workspace",
+        )
+        provenance = data["issues"][0]["fix_patch_provenance"]
+        assert provenance["patch_path"] == str(patch.resolve())
+        result = _apply(repo, state_dir, issues_file, data, checks, tmp_path, selector="ISS-0")
+        assert result["applied"] is True and result["finding_ids"] == ["f0", "f1"]
+        assert (repo / "app.py").read_text() == PATCHED
+
+    def test_batch_patch_outside_every_trusted_root_is_refused(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(acceptance, "verify_fix_closed", _closed)
+        repo, state_dir, issues_file, data, checks, patch, base = _pending(
+            tmp_path, batch_root=tmp_path / "elsewhere",
+        )
+        with pytest.raises(rp.PatchRefusal, match="outside repository state and the trusted batch directory"):
+            _apply(repo, state_dir, issues_file, data, checks, tmp_path)
+
+    def test_ambient_git_location_variables_cannot_redirect_the_checkout(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(acceptance, "verify_fix_closed", _closed)
+        repo, state_dir, issues_file, data, checks, patch, base = _pending(tmp_path)
+        (tmp_path / "decoy").mkdir()
+        decoy = _repo(tmp_path / "decoy")
+        monkeypatch.setenv("GIT_DIR", str(decoy / ".git"))
+        monkeypatch.setenv("GIT_WORK_TREE", str(decoy))
+        result = _apply(repo, state_dir, issues_file, data, checks, tmp_path)
+        assert result["applied"] is True
+        assert (repo / "app.py").read_text() == PATCHED
+        assert (decoy / "app.py").read_text() == "value = 1\n"
+        assert _git(decoy, "rev-parse", "HEAD").stdout.decode().strip() != result["commit"]
+
+    def test_repository_hooks_cannot_rewrite_the_verified_commit(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(acceptance, "verify_fix_closed", _closed)
+        repo, state_dir, issues_file, data, checks, patch, base = _pending(tmp_path)
+        hook = repo / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\necho '# hook touched this' >> app.py\ngit add app.py\n")
+        hook.chmod(0o755)
+        result = _apply(repo, state_dir, issues_file, data, checks, tmp_path)
+        assert _git(repo, "show", "HEAD:app.py").stdout.decode() == PATCHED
+        assert (repo / "app.py").read_text() == PATCHED
+        assert _git(repo, "status", "--porcelain").stdout == b""
 
     def test_new_and_multiple_files_land_in_tree_index_and_commit(self, tmp_path, monkeypatch):
         """A patch that adds a file and edits another is applied to the index
@@ -382,8 +438,10 @@ class TestApplyRefusals:
             issue.pop(rp.PROVENANCE_KEY)
             expect = "no provenance"
         elif drift == "outside-state":
+            # A solo patch demoted to an absolute path is outside every trusted
+            # batch root: refused, never resolved by its recorded location.
             issue[rp.PROVENANCE_KEY]["patch_rel"] = None
-            expect = "not recorded under repository state"
+            expect = "outside repository state and the trusted batch directory"
         elif drift == "deleted":
             patch.unlink()
             expect = "missing or escapes"

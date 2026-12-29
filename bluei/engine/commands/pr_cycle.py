@@ -1559,6 +1559,10 @@ def _process_one_issue(
                     ),
                     discovery_scope=getattr(args, "discovery_scope", "repository"),
                 )
+                # One pending pointer at a time: an older selected or batch
+                # pointer must not shadow the patch recorded just now.
+                for _stale_key in ("verified_fix_patch", "selected_fix_patch"):
+                    issue.pop(_stale_key, None)
                 issue["selected_fix_patch" if selected_repair else "verified_fix_patch"] = str(_patch_path)
                 set_issue_status(issue, "open", "candidate patch verified; source finding remains open until applied")
                 if issue in ctx.issues_data.get("issues", []):

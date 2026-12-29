@@ -888,7 +888,11 @@ retained before it was introduced cannot be applied — discard them and run
 again), the patch is a regular file inside repository state whose bytes still
 match the digest recorded at retention, the configured checks are unchanged,
 the checkout is clean and at the recorded base commit, and `git apply --check
---index` accepts the exact bytes against both tree and index.
+--index` accepts the exact bytes against both tree and index. Solo and
+selected patches are resolved relative to the repository state directory;
+batch patches are retained next to the batch state file (the engine's default
+is a global directory) and are accepted only when their recorded absolute
+path lies under that default directory or under the workspace.
 
 **What `apply` does with `--no-dry-run`:** it holds the repository's patch
 lock and every run-phase lock for the whole operation (a cycle already running
@@ -912,7 +916,11 @@ GitHub) is reported with exit `1`, keeps the commit and the local ledger
 entry, and never undoes the local state; the issue then stays pending and a
 repeated apply refuses because the checkout moved. The commit uses the
 checkout's own git identity; without one the apply is reported as failed with
-verified changes left uncommitted and the issue still pending.
+verified changes left uncommitted and the issue still pending. Ambient
+`GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE`-style variables are dropped for
+the whole operation so every git command sees the registered checkout, and
+repository hooks are skipped for this one commit so a pre-commit hook cannot
+rewrite the verified bytes.
 
 **What `discard` does:** clears the pointer, records the decision (patch,
 reason, time) under `discarded_fix_patches` on the issue, keeps the status

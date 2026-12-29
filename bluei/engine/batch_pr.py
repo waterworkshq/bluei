@@ -504,11 +504,13 @@ def process_batch(
             from bluei.engine.retained_patches import PROVENANCE_KEY, build_provenance
 
             # One shared patch covers every member; record what a later
-            # apply needs to verify the exact bytes for all of them.
-            batch_state_file = getattr(args, "batch_state_file", None)
+            # apply needs to verify the exact bytes for all of them. Batch
+            # patches live next to the batch state file, not under the
+            # repository state directory, so they are recorded by absolute
+            # path and apply trusts only the default batch directory or the
+            # workspace to contain them.
             provenance = build_provenance(
-                patch_path=patch_path,
-                state_dir=Path(batch_state_file).parent if batch_state_file else None,
+                patch_path=patch_path, state_dir=None,
                 base=candidate_base, checks=baseline_checks, prefix="batch-fix",
                 finding_ids=[f.finding_id for f in batch.findings],
                 issue_ids=[i.get("id") or i.get("finding_id") for i in batch.issues],
@@ -534,6 +536,10 @@ def process_batch(
             from bluei.engine.issue_lifecycle import set_issue_status
 
             for issue in batch.issues:
+                # One pending pointer at a time; an older solo or selected
+                # pointer must not shadow the batch patch recorded just now.
+                for stale_key in ("verified_fix_patch", "selected_fix_patch"):
+                    issue.pop(stale_key, None)
                 issue["verified_fix_patch"] = str(patch_path)
                 issue[PROVENANCE_KEY] = dict(provenance)
                 issue_id = issue.get("id") or issue.get("finding_id") or ""

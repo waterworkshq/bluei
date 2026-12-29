@@ -100,6 +100,7 @@ def build_provenance(*, patch_path: Path, state_dir: Optional[Path], base: Optio
             patch_rel = None
     return {
         "patch_rel": patch_rel,
+        "patch_path": str(resolved),
         "patch_name": patch_path.name,
         "patch_sha256": patch_sha256(patch_path),
         "base": base,
@@ -161,8 +162,33 @@ def select_pending(issues_data: Dict[str, Any], selector: str) -> list:
 # Verification (read-only)
 # ---------------------------------------------------------------------------
 
+# Environment variables that would redirect git away from the checkout given
+# as cwd; apply never lets an ambient one point at another repository.
+_GIT_LOCATION_VARS = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX", "GIT_CEILING_DIRECTORIES",
+)
+
+
+@contextmanager
+def _without_git_location_vars():
+    """Drop ambient git location variables for the whole operation.
+
+    The shared acceptance primitives run their own git commands; stripping the
+    variables only from this module's calls would leave those primitives
+    looking at whatever ``GIT_DIR`` points at. The process is the CLI's own
+    and short-lived, so the removal is scoped to the operation and restored.
+    """
+    saved = {key: os.environ.pop(key) for key in _GIT_LOCATION_VARS if key in os.environ}
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
+
+
 def _git(repo: Path, *args: str, input_bytes: Optional[bytes] = None, timeout: int = 120):
-    env = dict(os.environ)
+    env = {key: value for key, value in os.environ.items() if key not in _GIT_LOCATION_VARS}
     env["GIT_TERMINAL_PROMPT"] = "0"
     return subprocess.run(
         ["git", *args], cwd=str(repo), input=input_bytes, capture_output=True,
@@ -179,22 +205,55 @@ def _checkout_clean(repo: Path) -> bool:
     return not status.strip()
 
 
-def resolve_patch(state_dir: Path, provenance: Dict[str, Any]) -> Path:
-    """Locate a retained patch by its recorded relative path, inside state only."""
+def _trusted_roots(workspace: Optional[Path]) -> list:
+    """Roots an absolutely recorded patch may live in: the engine's default
+    batch-state directory (where ``--batch-state-file`` points by default, and
+    therefore where default batch patches are retained) and the workspace."""
+    from bluei.engine.constants import DEFAULT_BATCH_STATE
+
+    roots = [Path(DEFAULT_BATCH_STATE).parent]
+    if workspace is not None:
+        roots.append(Path(workspace))
+    return roots
+
+
+def resolve_patch(state_dir: Path, provenance: Dict[str, Any],
+                  workspace: Optional[Path] = None) -> Path:
+    """Locate a retained patch, inside repository state or a trusted root only.
+
+    Solo and selected patches are recorded relative to the repository state
+    directory. Batch patches are retained next to the batch state file, which
+    is not the repository state directory, so they are recorded by absolute
+    path and accepted only under a trusted root.
+    """
     rel = provenance.get("patch_rel")
+    absolute = provenance.get("patch_path")
     name = provenance.get("patch_name")
-    if not isinstance(rel, str) or not rel or not isinstance(name, str):
+    if not isinstance(name, str) or not name:
         raise PatchRefusal("patch is not recorded under repository state; apply refuses it")
     if Path(name).name != name or not any(name.startswith(prefix + "-") for prefix in PATCH_PREFIXES):
         raise PatchRefusal("patch name does not identify a supported retained patch")
-    state_dir = Path(state_dir).resolve()
-    path = state_dir / rel
-    if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(state_dir):
-        raise PatchRefusal("retained patch is missing or escapes repository state")
+    if isinstance(rel, str) and rel:
+        state_dir = Path(state_dir).resolve()
+        path = state_dir / rel
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(state_dir):
+            raise PatchRefusal("retained patch is missing or escapes repository state")
+        return path
+    if not isinstance(absolute, str) or not absolute:
+        raise PatchRefusal("patch is not recorded under repository state; apply refuses it")
+    path = Path(absolute)
+    if path.name != name:
+        raise PatchRefusal("recorded patch path and name disagree")
+    resolved = path.resolve()
+    if path.is_symlink() or not path.is_file() or not any(
+        resolved.is_relative_to(root.resolve()) for root in _trusted_roots(workspace)
+    ):
+        raise PatchRefusal("retained patch is missing or outside repository state and the trusted batch directory")
     return path
 
 
-def verify_pending(*, repo_path: Path, state_dir: Path, checks, issues: list) -> Dict[str, Any]:
+def verify_pending(*, repo_path: Path, state_dir: Path, checks, issues: list,
+                   workspace: Optional[Path] = None) -> Dict[str, Any]:
     """Prove the exact retained bytes still apply to the registered checkout.
 
     Every check refuses without mutating anything: provenance present and
@@ -218,7 +277,7 @@ def verify_pending(*, repo_path: Path, state_dir: Path, checks, issues: list) ->
         raise PatchRefusal("unsupported retained patch prefix")
     if provenance.get("patch_name") != Path(pointer(issues[0])).name:
         raise PatchRefusal("the pending pointer and the recorded provenance name different patches")
-    patch_path = resolve_patch(state_dir, provenance)
+    patch_path = resolve_patch(state_dir, provenance, workspace)
     try:
         patch_bytes = _read_patch(patch_path)
     except ValueError as exc:
@@ -348,7 +407,10 @@ def _commit_patch_files(repo_path: Path, provenance: Dict[str, Any], findings: l
     rules = ", ".join(sorted({f.rule for f in findings}))
     message = f"bluei: apply retained patch {provenance['patch_name']} ({rules})"
     try:
-        _git(repo_path, "commit", "-q", "-m", message)
+        # Repository hooks are skipped for this one commit: a pre-commit hook
+        # could rewrite the staged bytes, and the commit must be the verified
+        # candidate, nothing else.
+        _git(repo_path, "-c", "core.hooksPath=", "commit", "-q", "-m", message)
     except subprocess.SubprocessError as exc:
         detail = getattr(exc, "stderr", b"") or b""
         lines = detail.decode(errors="replace").strip().splitlines()[:3]
@@ -398,8 +460,21 @@ def apply_retained(*, repo_path: Path, repo_config, repo_name: str, state_dir: P
     acceptance gate (qualified checks, closure for every member, unchanged
     candidate), commit exactly the applied files locally, then record the
     outcome. Any failure restores the checkout and leaves the issues exactly
-    as they were.
+    as they were. Ambient git location variables are dropped for the whole
+    operation so every git command — ours and the shared primitives' — sees
+    the checkout given as ``repo_path``.
     """
+    with _without_git_location_vars():
+        return _apply_retained(
+            repo_path=repo_path, repo_config=repo_config, repo_name=repo_name, state_dir=state_dir,
+            workspace=workspace, issues_file=issues_file, issues_data=issues_data, checks=checks,
+            selector=selector, dry_run=dry_run, log_file=log_file, docs_index_file=docs_index_file,
+        )
+
+
+def _apply_retained(*, repo_path: Path, repo_config, repo_name: str, state_dir: Path, workspace: Path,
+                    issues_file: Path, issues_data: Dict[str, Any], checks, selector: str, dry_run: bool,
+                    log_file: Path, docs_index_file: Optional[Path] = None) -> Dict[str, Any]:
     from bluei.engine.cascade import default_checkpoint_dir
     from bluei.engine.issue_lifecycle import set_issue_status
     from bluei.engine.repair_acceptance import prepare_baseline, validate_candidate
@@ -410,7 +485,8 @@ def apply_retained(*, repo_path: Path, repo_config, repo_name: str, state_dir: P
 
     repo_path = Path(repo_path).resolve()
     issues = select_pending(issues_data, selector)
-    verified = verify_pending(repo_path=repo_path, state_dir=state_dir, checks=checks, issues=issues)
+    verified = verify_pending(repo_path=repo_path, state_dir=state_dir, checks=checks, issues=issues,
+                              workspace=workspace)
     provenance, patch_bytes = verified["provenance"], verified["patch_bytes"]
     base = verified["head"]
     findings = _findings_for(issues)

@@ -383,34 +383,42 @@ class TestLocalMode:
         # The local detail never parses into a PR count.
         assert parse_pr_count(result.detail) == 0
 
-    def test_default_patch_dir_records_a_state_relative_patch(
+    def test_default_patch_dir_records_an_absolute_trusted_patch(
         self, tmp_path, make_finding, monkeypatch, plumbing, fake_acceptance
     ):
-        """Without an artifact dir the batch patch lands under the repo state
-        directory, and provenance records it as a relative path that apply
-        can resolve and contain."""
+        """Without an artifact dir the batch patch lands next to the batch
+        state file — the engine's default is a global directory, not the
+        repository state — so provenance records it by absolute path, and
+        apply resolves it only under a trusted root (here: the workspace)."""
         from bluei.engine import retained_patches as rp
 
-        target = tmp_path / "state" / "batch-patches" / "batch-fix-x.patch"
+        batch_root = tmp_path / "engine-state"
+        target = batch_root / "batch-patches" / "batch-fix-x.patch"
         target.parent.mkdir(parents=True)
         target.write_bytes(b"diff --git a/src/a.py b/src/a.py\n")
         fake_acceptance["retain_result"] = target
         monkeypatch.setattr(batch_pr, "apply_batch_fixes", _fake_apply())
         batch = _make_batch(make_finding)
+        args = _args(tmp_path, dry_run=False, live=False)
+        args.batch_state_file = str(batch_root / "batches.jsonl")
         result = process_batch(
             batch,
             tmp_path / "repo",
-            _args(tmp_path, dry_run=False, live=False),
+            args,
             tmp_path / "run.log",
             baseline_checks=BASELINE_CHECKS,
             repo_baseline_results=REPO_BASELINE,
         )
         assert result.success is True
         provenance = batch.issues[0]["fix_patch_provenance"]
-        assert provenance["patch_rel"] == "batch-patches/batch-fix-x.patch"
+        assert provenance["patch_rel"] is None
+        assert provenance["patch_path"] == str(target.resolve())
         assert provenance["allow_unchanged_baseline_failures"] is False
         assert provenance["discovery_scope"] == "repository"
-        assert rp.resolve_patch(tmp_path / "state", provenance) == fake_acceptance["retain_result"]
+        repo_state = tmp_path / "repos" / "fixture" / "state"
+        assert rp.resolve_patch(repo_state, provenance, workspace=batch_root) == target
+        with pytest.raises(rp.PatchRefusal, match="outside repository state and the trusted batch directory"):
+            rp.resolve_patch(repo_state, provenance, workspace=tmp_path / "unrelated")
 
 
 class TestPublishMode:
