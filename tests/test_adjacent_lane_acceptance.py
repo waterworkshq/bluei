@@ -1037,15 +1037,24 @@ def test_validator_cache_fallback_creation_errors_fail_closed(tmp_path, monkeypa
 def test_validator_cache_unresolvable_worktree_fails_closed(tmp_path, monkeypatch):
     """A worktree path that cannot be resolved (symlink loop) is an OSError, so
     run_named_checks reports the checks unavailable instead of crashing."""
-    import os
+    import pathlib
 
     from bluei.engine import validation
 
     validation._VALIDATOR_CACHE_DIRS.clear()
     loop_a = tmp_path / "loop-a"
-    loop_b = tmp_path / "loop-b"
-    os.symlink(loop_b, loop_a)
-    os.symlink(loop_a, loop_b)
+    loop_a.mkdir()
+    # Python 3.11/3.12 raise RuntimeError from resolve() on a symlink loop and
+    # 3.13 does not; simulate the raising resolve so the guard is tested the
+    # same way on every supported version.
+    real_resolve = pathlib.Path.resolve
+
+    def looped_resolve(self, *args, **kwargs):
+        if self == loop_a:
+            raise RuntimeError("Symlink loop")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "resolve", looped_resolve)
     with pytest.raises(OSError, match="cannot be resolved"):
         validation._validator_cache_dir(loop_a)
     results = validation.run_named_checks(
