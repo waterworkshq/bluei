@@ -255,7 +255,9 @@ def _find_orphan_patches(
         if not isinstance(payload, dict):
             continue
         phase_id = payload.get("phase_id")
-        if phase_id not in saved_fixed_phase_ids:
+        # A torn or hand-edited record may carry any JSON type here; only a
+        # string can name a saved phase, anything else is not a reference.
+        if not isinstance(phase_id, str) or phase_id not in saved_fixed_phase_ids:
             continue
         finding_id = payload.get("finding_id")
         finding_label = (
@@ -306,7 +308,13 @@ def _find_orphan_patches(
         for entry in sorted(patches_dir.rglob("*")):
             if not (entry.is_file() or entry.is_symlink()):
                 continue
-            if entry.is_symlink() or entry.resolve() not in referenced:
+            try:
+                unresolved = entry.resolve() not in referenced
+            except (OSError, RuntimeError):
+                # Symlink loops surface as RuntimeError: an entry whose
+                # location cannot be resolved is not a referenced patch.
+                unresolved = True
+            if entry.is_symlink() or unresolved:
                 orphans.append(entry.relative_to(campaign_dir).as_posix())
     return tuple(orphans), tuple(missing)
 

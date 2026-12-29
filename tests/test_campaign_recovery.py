@@ -1,5 +1,6 @@
 import errno
 import json
+import os
 import logging
 import subprocess
 import sys
@@ -858,6 +859,43 @@ def test_cli_unreadable_events_file_exits_1_without_traceback(
         assert result.returncode == 1, f"{subargs}: {result.stderr}"
         assert "bluei: campaign recovery failed:" in result.stderr
         assert "Traceback" not in result.stderr
+
+
+def test_reconcile_tolerates_non_string_phase_id_in_torn_event(tmp_path: Path) -> None:
+    """A hand-edited ``finding.fixed`` record with a list ``phase_id`` is not a
+    reference and must not raise TypeError out of the orphan scan."""
+    repos_dir, campaign_dir, campaign_id = _create_cli_campaign(tmp_path)
+    patches_dir = campaign_dir / "patches"
+    patches_dir.mkdir()
+    (patches_dir / "other.patch").write_text("garbage\n")
+    with (campaign_dir / "events.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "event": "finding.fixed",
+                    "payload": {"phase_id": ["p1"], "finding_id": "f9", "patch": "patches/other.patch"},
+                }
+            )
+            + "\n"
+        )
+    store = CampaignStateManager(repos_dir / "demo" / "state" / "campaigns")
+    report = reconcile_campaign(store, campaign_id, record_event=False)
+    assert report.orphan_patches == ("patches/other.patch",)
+
+
+def test_reconcile_reports_symlink_loop_under_patches_without_raising(tmp_path: Path) -> None:
+    repos_dir, campaign_dir, campaign_id = _create_cli_campaign(tmp_path)
+    patches_dir = campaign_dir / "patches"
+    patches_dir.mkdir()
+    loop_a = patches_dir / "loop-a"
+    loop_b = patches_dir / "loop-b"
+    os.symlink(loop_b, loop_a)
+    os.symlink(loop_a, loop_b)
+    store = CampaignStateManager(repos_dir / "demo" / "state" / "campaigns")
+    report = reconcile_campaign(store, campaign_id, record_event=False)
+    assert "patches/loop-a" in report.orphan_patches
+    assert "patches/loop-b" in report.orphan_patches
+    assert report.has_inconsistencies
 
 
 def test_reconcile_reports_dangling_patches_symlink(tmp_path: Path) -> None:
