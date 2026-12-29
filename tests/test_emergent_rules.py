@@ -28,6 +28,7 @@ from bluei.app.emergent_rules import (
 )
 from bluei.engine.models import Finding
 from bluei.engine.pattern_store import FixPattern
+from bluei.engine.structural_hash import compute_structural_hash
 
 
 def _days_ago(n: int) -> str:
@@ -1437,6 +1438,53 @@ class TestNegativeCorpusRateStructural:
 
         assert result["status"] == "rejected"
         assert result["false_positive_rate"] == pytest.approx(2 / 3)
+
+    def test_structural_negative_embedding_matching_statement_is_counted(self):
+        """A negative embedding a violating statement counts, matching the
+        shadow scanner's statement-subtree granularity."""
+        rule = self._structural_rule(
+            rule_id="er-neg-struct-embed",
+            negative_examples=[
+                'def f():\n    raise SomeError("msg")\n    return "ok"',
+            ],
+        )
+        assert _negative_corpus_rate(rule) == 1.0
+
+    def test_structural_multi_statement_negative_without_matching_subtree_is_zero(self):
+        rule = self._structural_rule(
+            rule_id="er-neg-struct-multi",
+            negative_examples=[
+                'def f():\n    x = 1\n    return "ok"',
+                'if ready:\n    y = 2',
+            ],
+        )
+        assert _negative_corpus_rate(rule) == 0.0
+
+    def test_structural_negative_matching_only_via_fuzzy_subtree_is_counted(self):
+        rule = self._structural_rule(
+            rule_id="er-neg-struct-fuzzy",
+            negative_examples=[
+                'def f():\n    raise ValueError("x", 1)',
+            ],
+        )
+        blob = json.loads(rule.detection_pattern.ast_pattern)
+        assert blob["hash"] != compute_structural_hash(
+            'raise ValueError("x", 1)', "python"
+        )
+        assert _negative_corpus_rate(rule) == 1.0
+
+    def test_structural_subtree_negative_rate_stays_in_unit_interval(self):
+        rule = self._structural_rule(
+            rule_id="er-neg-struct-unit",
+            negative_examples=[
+                'def f():\n    raise SomeError("msg")',
+                'raise ValueError("y")',
+                'def g():\n    return "ok"',
+            ],
+        )
+        rate = _negative_corpus_rate(rule)
+        assert rate == pytest.approx(2 / 3)
+        assert 0.0 <= rate <= 1.0
 
     def test_structural_empty_negatives_get_none_and_gate_stays_unsatisfied(
         self, tmp_path

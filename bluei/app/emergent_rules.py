@@ -933,10 +933,13 @@ def _usable_structural_blob(ast_pattern: str | None) -> dict | None:
 def _measure_structural_fps(rule: EmergentRule) -> int:
     """Count STRUCTURAL matches among ``rule.negative_examples``.
 
-    Mirrors :func:`_scan_structural`'s match logic: a negative example counts
-    as a false positive if its structural hash equals the blob's ``hash`` OR
-    its fuzzy similarity to ``canonical_snippet`` clears the rule's threshold.
-    Non-Python / malformed blobs count zero (AC-P4-4 — no crash).
+    Mirrors :func:`_scan_structural`'s match logic: for Python rules each
+    negative example is parsed and every statement-boundary subtree is
+    tested, and the example counts once as a false positive if any subtree's
+    structural hash equals the blob's ``hash`` OR its fuzzy similarity to
+    ``canonical_snippet`` clears the rule's threshold. Non-Python rules keep
+    the whole-example hash/fuzzy comparison. Malformed blobs count zero
+    (AC-P4-4 — no crash).
     """
     blob = _usable_structural_blob(rule.detection_pattern.ast_pattern)
     if blob is None:
@@ -945,24 +948,52 @@ def _measure_structural_fps(rule: EmergentRule) -> int:
     canonical = blob.get("canonical_snippet") or ""
     language = rule.language or blob.get("language") or "python"
     threshold = get_fuzzy_threshold(rule.rule_id)
+
+    def _matches(snippet: str) -> bool:
+        try:
+            sub_hash = compute_structural_hash(snippet, language)
+        except Exception:
+            return False
+        if sub_hash == target_hash:
+            return True
+        if canonical:
+            try:
+                score = fuzzy_structural_match(snippet, canonical, language)
+            except Exception:
+                score = 0.0
+            if score >= threshold:
+                return True
+        return False
+
+    if language != "python":
+        return sum(
+            1
+            for example in rule.negative_examples
+            if example and example.strip() and _matches(example)
+        )
     count = 0
     for example in rule.negative_examples:
         if not example or not example.strip():
             continue
         try:
-            sub_hash = compute_structural_hash(example, language)
-        except Exception:
-            continue
-        if sub_hash == target_hash:
-            count += 1
-            continue
-        if canonical:
-            try:
-                score = fuzzy_structural_match(example, canonical, language)
-            except Exception:
-                score = 0.0
-            if score >= threshold:
+            tree = ast.parse(example)
+        except (SyntaxError, ValueError, RecursionError):
+            if _matches(example):
                 count += 1
+            continue
+        matched = False
+        for subtree in _iter_structural_subtrees(tree):
+            try:
+                snippet_src = ast.get_source_segment(example, subtree) or ""
+            except Exception:
+                snippet_src = ""
+            if not snippet_src.strip():
+                continue
+            if _matches(snippet_src):
+                matched = True
+                break
+        if matched:
+            count += 1
     return count
 
 
