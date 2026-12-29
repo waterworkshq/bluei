@@ -124,11 +124,11 @@ bluei campaign <subcommand> --repo <name> [options]
 |------------|-------------|
 | `plan` | Read current findings and print an ordered campaign plan |
 | `list` | List saved campaign plans |
-| `status <id>` | Show a saved campaign plan with progress |
+| `status <id>` | Show a saved campaign plan with progress and recovery report |
 | `events <id>` | Show recent campaign event history |
-| `run <id>` | Walk or guardedly execute a saved plan |
+| `run <id>` | Walk or guardedly execute a saved plan (refuses on recovery inconsistencies) |
 | `pause <id>` | Pause a saved campaign plan |
-| `resume <id>` | Resume a paused campaign plan |
+| `resume <id>` | Resume a paused campaign plan (refuses on recovery inconsistencies) |
 | `abort <id>` | Abort a saved campaign plan |
 
 **Flags:**
@@ -166,7 +166,18 @@ bluei campaign resume camp-20260518-abc123 --repo my-app
 bluei campaign abort camp-20260518-abc123 --repo my-app --reason "scope changed"
 ```
 
-**Exit codes:** `0` (success), `1` (error/invalid args), `2` (campaign aborted — no matching findings)
+**Startup reconciliation:** `status`, `resume`, and `run` (both `--dry-run` and
+`--allow-mutate`) run `reconcile_campaign` before acting. It checks for patch
+files under `patches/` not referenced by any saved fixed finding (including
+symlinks), torn/non-dict/invalid-UTF-8 lines in `events.jsonl` (counted and
+warned, never rewritten), and phases recorded fixed or completed in
+`campaign.json` whose `finding.fixed` or `phase.completed` events are missing.
+Nothing is deleted, moved, or invented; when inconsistencies are found, a
+deduplicated `recovery.identified` event is appended, `status` prints the report
+and exits `0`, and `resume`/`run` refuse before mutating state with exit code
+`2` and the refusal reason plus report on stderr.
+
+**Exit codes:** `0` (success), `1` (error/invalid args), `2` (campaign aborted — no matching findings; or `resume`/`run` refused due to recovery inconsistencies)
 
 ---
 
@@ -1285,7 +1296,7 @@ The bluei CLI dispatcher returns the following exit codes:
 |------|---------|------|
 | `0` | Success | Command completed successfully |
 | `1` | General failure | Invalid arguments, missing required parameters, unknown command, engine failure, path not found |
-| `2` | Campaign aborted | Campaign plan returned with `aborted` status (no matching findings) |
+| `2` | Campaign aborted / recovery refusal | Campaign plan returned with `aborted` status (no matching findings), or `campaign resume`/`run` refused due to startup recovery inconsistencies |
 
 > **Note:** The engine (`bluei/engine/`) may return
 > additional exit codes not tracked by the dispatcher. Safety gates within the
