@@ -952,6 +952,28 @@ def test_load_outcome_funnel_tolerates_malformed_file_shapes(tmp_path):
     assert "Outcome Funnel" in render_funnel_text(result)
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b'{"issues": [{"finding_id": "f1", "path": "a.py", "rule": "ruff-s311", "line": 1",',
+        b"\xff\xfe\x00garbage",
+    ],
+    ids=["truncated-json", "invalid-utf8"],
+)
+def test_load_outcome_funnel_tolerates_unreadable_issues_json(tmp_path, payload):
+    """Truncated JSON and invalid UTF-8 in issues.json degrade to zero issues
+    with the file still reported present; the report renders."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "findings.jsonl").write_text(json.dumps(_finding("f1")) + "\n", encoding="utf-8")
+    (state_dir / "issues.json").write_bytes(payload)
+    result = load_outcome_funnel(state_dir)
+    assert result["stages"]["discovered"] == 1
+    assert result["stages"]["admitted"] == 0
+    assert result["sources"]["issues.json"]["present"] is True
+    assert "Outcome Funnel" in render_funnel_text(result)
+
+
 def test_suppressed_detection_is_case_insensitive():
     findings = [_finding("f1"), _finding("f2"), _finding("f3")]
     issues = {

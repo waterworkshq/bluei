@@ -403,7 +403,9 @@ def _load_issues_raw(path: Path) -> Any:
     """Read issues.json without normalizing shape; the funnel counts skips."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
+        # ValueError covers JSONDecodeError and UnicodeDecodeError: a file
+        # that cannot be read as JSON contributes no issues, not a crash.
         return {"issues": []}
     return data
 
