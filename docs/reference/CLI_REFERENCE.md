@@ -1083,13 +1083,20 @@ bluei report <project-name> [options]
 `bluei report <project> --funnel` joins the existing per-repository state files
 (`findings.jsonl`, `issues.json`, `state.json`, `retained_patch_events.jsonl`)
 into cumulative "ever reached" stage counts keyed per finding (uniquely; a
-reopened issue still counts as resolved and verified):
+reopened issue still counts as resolved and verified). Stages are cumulative
+and nested: membership in a later stage implies every earlier one, and keys
+known only from ledger events or `created[]` PR entries are closed into every
+preceding stage (`resolved ⊆ applied ⊆ verified ⊆ attempted ⊆ admitted ⊆
+discovered`, and `published ⊆ applied`, `discarded ⊆ verified`):
 
-- Primary path: `discovered` (findings) → `admitted` (unique non-suppressed
-  issues) → `attempted` (`fix_attempted` history, or verified) → `verified`
-  (retained patch pointer, `candidate patch verified` history detail,
-  `applied_fix_patch`/`discarded_fix_patches`, `patch-verified` finding
-  activity, `resolved_verified` history event, or current
+- Primary path: `discovered` (unique non-empty `finding_id`s from
+  `findings.jsonl`; repeated rows count once, rows without a usable id are
+  excluded from the stage and reported as `sources["findings.jsonl"]
+  ["rows_without_id"]`, while `records` stays the raw row count) → `admitted`
+  (unique non-suppressed issues) → `attempted` (`fix_attempted` history, or
+  verified) → `verified` (retained patch pointer, `candidate patch verified`
+  history detail, `applied_fix_patch`/`discarded_fix_patches`,
+  `resolved_verified` history event, or current
   `resolved_verified`/`resolved_merged` status) → `applied` (`applied_fix_patch`,
   `applied` ledger events including every batch member, `pr_opened` history, or
   `github.pr_number` — the live-PR repair path) → `resolved` (any `resolved_*`
@@ -1102,16 +1109,23 @@ reopened issue still counts as resolved and verified):
   `needs_human`.
 
 An issue without a `finding_id` is keyed by its own issue id and is never
-joined to finding-keyed events or activity. Conversion ratios exist only along
-the primary path (`discovered_to_admitted` … `resolved_to_published`) and are
-`None` where the preceding count is zero; side exits render as "side exit"
-without a conversion value. Per-rule counts cover
+joined to finding-keyed events. Suppressed detection is case-insensitive
+(`issue_id` `SUPPRESSED` or status `suppressed_cross_cycle`). Malformed input
+never aborts the funnel: a non-dict row in `findings.jsonl`, an `issues.json`
+whose `issues` is not a list, or a non-dict issue record is skipped and counted
+in `sources[...]["skipped"]`, and the funnel still renders. Conversion ratios
+exist only along the primary path (`discovered_to_admitted` …
+`resolved_to_published`) and are `None` where the preceding count is zero; side
+exits render as "side exit" without a conversion value. Per-rule counts cover
 attempted/verified/applied/discarded/resolved. Each source reports presence and
-record count (`state.json` counts top-level `created[]` entries). It is
-read-only: missing files and ledgers contribute zeros and are reported as
-missing. With `--funnel`, `--format` supports `text` (default) or `json` only
-(other formats exit 1) and `--watch` is rejected with exit 1; `--output <path>`
-(or `-o`, `--output=<path>`) writes the rendered output to a file.
+(raw) record count (`state.json` counts top-level `created[]` entries); the
+findings and issues sources additionally report `skipped`, and findings reports
+`rows_without_id`. It is read-only: missing files and ledgers contribute zeros
+and are reported as missing. With `--funnel`, `--format` supports `text`
+(default) or `json` only (other formats exit 1) and `--watch` is rejected with
+exit 1; `--output <path>` (or `-o`, `--output=<path>`) writes the rendered
+output to a file, exiting 1 with a `could not write report to` message when the
+destination cannot be written.
 
 **Examples:**
 

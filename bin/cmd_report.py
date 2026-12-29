@@ -88,7 +88,14 @@ def _cmd_report(name: str, passthrough: list[str]):
             else render_funnel_text(funnel)
         )
         if output:
-            Path(output).write_text(output_text)
+            try:
+                Path(output).write_text(output_text)
+            except OSError as exc:
+                print(
+                    f"bluei: could not write report to {output}: {exc}",
+                    file=sys.stderr,
+                )
+                return 1
             print(f"Report written to {output}")
         else:
             print(output_text)

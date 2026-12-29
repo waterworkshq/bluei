@@ -4,19 +4,26 @@ Every stage is backed by a field a real writer already records under
 ``repos/<name>/state/``; this module only loads and counts, never writes.
 Missing files contribute zero and are reported explicitly in ``sources``.
 
-Stage counts are cumulative: a key stays counted in every stage it ever
-reached, even if the issue was later reopened. ``discarded`` and
-``needs_human`` are side exits and carry no conversion ratios. The
+Stage counts are cumulative and nested: membership in a later stage implies
+every earlier one. A key stays counted in every stage it ever reached, even if
+the issue was later reopened, and keys known only from ledger events or
+``created[]`` PR entries are closed into every preceding stage. ``discarded``
+and ``needs_human`` are side exits and carry no conversion ratios. The
+``discovered`` stage counts unique non-empty finding ids from
+``findings.jsonl``; rows without a usable id are reported as
+``rows_without_id`` and excluded from the stage. Malformed rows and records are
+skipped and counted in ``skipped`` rather than aborting the funnel. The
 ``state.json`` source count is the number of top-level ``created[]`` entries.
 """
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from bluei.engine.jsonl import read_jsonl
-from bluei.engine.state import load_issues, load_state
+from bluei.engine.state import load_state
 
 # Primary path: each stage counts keys that ever reached it. Ratios only
 # follow this path.
@@ -72,8 +79,9 @@ def _issue_key(issue: Dict[str, Any], index: int) -> str:
 
 def _is_suppressed(issue: Dict[str, Any]) -> bool:
     return (
-        str(issue.get("issue_id") or "") == "SUPPRESSED"
-        or str(issue.get("status") or "") == "suppressed_cross_cycle"
+        str(issue.get("issue_id") or "").strip().upper() == "SUPPRESSED"
+        or str(issue.get("status") or "").strip().lower()
+        == "suppressed_cross_cycle"
     )
 
 
@@ -140,13 +148,56 @@ def build_outcome_funnel(
     state_present = state is not None
     events_present = events is not None
 
-    finding_rows = _list_records(findings)
-    issue_records = _list_records(
-        issues.get("issues", []) if isinstance(issues, dict) else []
-    )
+    findings_skipped = 0
+    findings_rows_without_id = 0
+    if isinstance(findings, list):
+        raw_finding_rows: List[Any] = findings
+    elif findings is None:
+        raw_finding_rows = []
+    else:
+        raw_finding_rows = []
+        findings_skipped += 1
+
+    finding_rows: List[Dict[str, Any]] = []
+    discovered: set[str] = set()
+    for row in raw_finding_rows:
+        if not isinstance(row, dict):
+            findings_skipped += 1
+            continue
+        finding_rows.append(row)
+        key = _finding_key(row.get("finding_id"))
+        if key is None:
+            findings_rows_without_id += 1
+        else:
+            discovered.add(key)
+
+    issues_skipped = 0
+    if issues is None:
+        raw_issue_rows: List[Any] = []
+    elif isinstance(issues, dict):
+        value = issues.get("issues", [])
+        if isinstance(value, list):
+            raw_issue_rows = value
+        else:
+            raw_issue_rows = []
+            issues_skipped += 1
+    else:
+        raw_issue_rows = []
+        issues_skipped += 1
+
+    issue_records: List[Dict[str, Any]] = []
+    for item in raw_issue_rows:
+        if not isinstance(item, dict):
+            issues_skipped += 1
+            continue
+        issue_records.append(item)
+
     state_data = state if isinstance(state, dict) else {}
+    created_value = state_data.get("created", [])
+    raw_created_rows = created_value if isinstance(created_value, list) else []
+    created_records = _list_records(created_value)
+    raw_event_rows = events if isinstance(events, list) else []
     event_rows = _list_records(events)
-    created_records = _list_records(state_data.get("created", []))
 
     admitted_keys: set[str] = set()
     issue_key_by_index: Dict[int, str] = {}
@@ -210,17 +261,6 @@ def build_outcome_funnel(
         if _is_published(issue):
             published.add(key)
 
-    # Solo retention also writes finding_activity action="patch-verified".
-    activity = state_data.get("finding_activity")
-    if isinstance(activity, dict):
-        for finding_id, entry in activity.items():
-            if not isinstance(entry, dict):
-                continue
-            if str(entry.get("last_action") or "").lower() == "patch-verified":
-                key = _finding_key(finding_id)
-                if key:
-                    verified.add(key)
-
     event_rule_hint: Dict[str, str] = {}
     for event in event_rows:
         event_name = str(event.get("event") or "").lower()
@@ -261,9 +301,15 @@ def build_outcome_funnel(
             if key:
                 published.add(key)
 
-    # A verified patch implies an attempt, including batch-local retention
-    # which records the pointer without a ``fix_attempted`` history event.
+    # Cumulative closure: membership in a later stage implies every earlier
+    # one. Applied/resolved/published evidence propagates backwards in
+    # dependency order, so keys known only from ledger events or ``created[]``
+    # PR entries join every preceding stage too.
+    applied |= resolved | published
+    verified |= applied | discarded
     attempted |= verified
+    admitted_keys |= attempted
+    discovered |= admitted_keys
 
     def rule_for_key(key: str) -> str:
         if key in issue_rule_by_key:
@@ -297,7 +343,7 @@ def build_outcome_funnel(
     }
 
     stages = {
-        "discovered": len(finding_rows),
+        "discovered": len(discovered),
         "admitted": len(admitted_keys),
         "attempted": len(attempted),
         "verified": len(verified),
@@ -315,32 +361,51 @@ def build_outcome_funnel(
             stages[current] / denominator if denominator > 0 else None
         )
 
-    if sources is None:
-        sources = {
-            "findings.jsonl": {
-                "present": findings_present,
-                "records": len(finding_rows),
-            },
-            "issues.json": {
-                "present": issues_present,
-                "records": len(issue_records),
-            },
-            "state.json": {
-                "present": state_present,
-                "records": len(created_records),
-            },
-            "retained_patch_events.jsonl": {
-                "present": events_present,
-                "records": len(event_rows),
-            },
-        }
+    source_report: Dict[str, Dict[str, Any]] = {
+        "findings.jsonl": {
+            "present": findings_present,
+            "records": len(raw_finding_rows),
+            "skipped": findings_skipped,
+            "rows_without_id": findings_rows_without_id,
+        },
+        "issues.json": {
+            "present": issues_present,
+            "records": len(raw_issue_rows),
+            "skipped": issues_skipped,
+        },
+        "state.json": {
+            "present": state_present,
+            "records": len(raw_created_rows),
+        },
+        "retained_patch_events.jsonl": {
+            "present": events_present,
+            "records": len(raw_event_rows),
+        },
+    }
+    if isinstance(sources, dict):
+        for filename, entry in sources.items():
+            if (
+                filename in source_report
+                and isinstance(entry, dict)
+                and "present" in entry
+            ):
+                source_report[filename]["present"] = bool(entry["present"])
 
     return {
         "stages": stages,
         "ratios": ratios,
         "by_rule": by_rule,
-        "sources": sources,
+        "sources": source_report,
     }
+
+
+def _load_issues_raw(path: Path) -> Any:
+    """Read issues.json without normalizing shape; the funnel counts skips."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"issues": []}
+    return data
 
 
 def load_outcome_funnel(state_dir: Path) -> Dict[str, Any]:
@@ -356,31 +421,18 @@ def load_outcome_funnel(state_dir: Path) -> Dict[str, Any]:
     state_present = state_path.is_file()
     events_present = events_path.is_file()
 
-    findings = read_jsonl(findings_path, dicts_only=True) if findings_present else []
-    issues = load_issues(issues_path) if issues_present else {"issues": []}
-    state = load_state(state_path) if state_present else {}
-    events = read_jsonl(events_path, dicts_only=True) if events_present else []
+    findings = (
+        read_jsonl(findings_path, dicts_only=False) if findings_present else None
+    )
+    issues = _load_issues_raw(issues_path) if issues_present else None
+    state = load_state(state_path) if state_present else None
+    events = read_jsonl(events_path, dicts_only=False) if events_present else None
 
-    issue_count = len(issues.get("issues", [])) if isinstance(issues, dict) else 0
-    created = state.get("created", []) if isinstance(state, dict) else []
-    sources = {
-        "findings.jsonl": {"present": findings_present, "records": len(findings)},
-        "issues.json": {"present": issues_present, "records": issue_count},
-        "state.json": {
-            "present": state_present,
-            "records": len(created) if isinstance(created, list) else 0,
-        },
-        "retained_patch_events.jsonl": {
-            "present": events_present,
-            "records": len(events),
-        },
-    }
     return build_outcome_funnel(
         findings=findings,
         issues=issues,
         state=state,
         events=events,
-        sources=sources,
     )
 
 
@@ -437,7 +489,14 @@ def render_funnel_text(funnel: Dict[str, Any]) -> str:
     for filename in SOURCE_FILES:
         entry = sources.get(filename) or {}
         state_label = "present" if entry.get("present") else "missing"
+        extras: List[str] = []
+        if entry.get("rows_without_id"):
+            extras.append(f"{int(entry.get('rows_without_id', 0))} without id")
+        if entry.get("skipped"):
+            extras.append(f"{int(entry.get('skipped', 0))} skipped")
+        suffix = f", {', '.join(extras)}" if extras else ""
         lines.append(
-            f"  {filename}: {state_label} ({int(entry.get('records', 0))} records)"
+            f"  {filename}: {state_label} "
+            f"({int(entry.get('records', 0))} records{suffix})"
         )
     return "\n".join(lines)

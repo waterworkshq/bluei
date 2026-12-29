@@ -170,8 +170,17 @@ def test_each_stage_and_ratios():
             "resolved": 0,
         },
     }
-    assert result["sources"]["findings.jsonl"] == {"present": True, "records": 5}
-    assert result["sources"]["issues.json"] == {"present": True, "records": 4}
+    assert result["sources"]["findings.jsonl"] == {
+        "present": True,
+        "records": 5,
+        "skipped": 0,
+        "rows_without_id": 0,
+    }
+    assert result["sources"]["issues.json"] == {
+        "present": True,
+        "records": 4,
+        "skipped": 0,
+    }
     assert result["sources"]["state.json"] == {"present": True, "records": 1}
 
 
@@ -254,8 +263,17 @@ def test_missing_ledgers_produce_zeros_and_explicit_sources():
         if name != "discovered"
     )
     assert result["by_rule"] == {}
-    assert result["sources"]["findings.jsonl"] == {"present": True, "records": 1}
-    assert result["sources"]["issues.json"] == {"present": False, "records": 0}
+    assert result["sources"]["findings.jsonl"] == {
+        "present": True,
+        "records": 1,
+        "skipped": 0,
+        "rows_without_id": 0,
+    }
+    assert result["sources"]["issues.json"] == {
+        "present": False,
+        "records": 0,
+        "skipped": 0,
+    }
     assert result["sources"]["state.json"] == {"present": False, "records": 0}
     assert result["sources"]["retained_patch_events.jsonl"] == {
         "present": False,
@@ -271,10 +289,17 @@ def test_empty_repo_is_all_zeros(tmp_path):
         assert missing["stages"][stage] == 0
     assert all(value is None for value in missing["ratios"].values())
     assert missing["by_rule"] == {}
-    assert all(
-        entry == {"present": False, "records": 0}
-        for entry in missing["sources"].values()
-    )
+    assert missing["sources"] == {
+        "findings.jsonl": {
+            "present": False,
+            "records": 0,
+            "skipped": 0,
+            "rows_without_id": 0,
+        },
+        "issues.json": {"present": False, "records": 0, "skipped": 0},
+        "state.json": {"present": False, "records": 0},
+        "retained_patch_events.jsonl": {"present": False, "records": 0},
+    }
 
     empty = build_outcome_funnel(
         findings=[], issues={"issues": []}, state={}, events=[]
@@ -294,7 +319,6 @@ def test_verified_and_published_sources():
         ]
     }
     state = {
-        "finding_activity": {"f5": {"last_action": "patch-verified"}},
         "created": [
             {
                 "type": "local_fix",
@@ -317,9 +341,22 @@ def test_verified_and_published_sources():
         events=[],
     )
 
-    assert result["stages"]["verified"] == 2  # f3 pointer, f5 activity
+    assert result["stages"]["verified"] == 3  # f3 pointer, f4 + f6 published
     assert result["stages"]["needs_human"] == 1
     assert result["stages"]["published"] == 2  # f4 status, f6 created PR
+
+
+def test_finding_activity_last_action_does_not_count_as_verified():
+    result = build_outcome_funnel(
+        findings=[_finding("f5")],
+        issues={"issues": []},
+        state={"finding_activity": {"f5": {"last_action": "patch-verified"}}},
+        events=[],
+    )
+
+    assert result["stages"]["verified"] == 0
+    assert result["stages"]["attempted"] == 0
+    assert result["stages"]["discovered"] == 1
 
 
 def test_load_outcome_funnel_reports_file_presence(tmp_path):
@@ -335,8 +372,17 @@ def test_load_outcome_funnel_reports_file_presence(tmp_path):
 
     assert result["stages"]["discovered"] == 1
     assert result["stages"]["admitted"] == 1
-    assert result["sources"]["findings.jsonl"] == {"present": True, "records": 1}
-    assert result["sources"]["issues.json"] == {"present": True, "records": 1}
+    assert result["sources"]["findings.jsonl"] == {
+        "present": True,
+        "records": 1,
+        "skipped": 0,
+        "rows_without_id": 0,
+    }
+    assert result["sources"]["issues.json"] == {
+        "present": True,
+        "records": 1,
+        "skipped": 0,
+    }
     assert result["sources"]["state.json"] == {"present": False, "records": 0}
     assert result["sources"]["retained_patch_events.jsonl"] == {
         "present": False,
@@ -493,8 +539,17 @@ def test_cli_report_funnel_text_and_json(tmp_path):
     assert data["stages"]["applied"] == 1
     assert data["stages"]["published"] == 1
     assert data["by_rule"]["ruff-b904"]["applied"] == 1
-    assert data["sources"]["findings.jsonl"] == {"present": True, "records": 2}
-    assert data["sources"]["issues.json"] == {"present": True, "records": 1}
+    assert data["sources"]["findings.jsonl"] == {
+        "present": True,
+        "records": 2,
+        "skipped": 0,
+        "rows_without_id": 0,
+    }
+    assert data["sources"]["issues.json"] == {
+        "present": True,
+        "records": 1,
+        "skipped": 0,
+    }
     assert data["sources"]["state.json"] == {"present": False, "records": 0}
     assert data["sources"]["retained_patch_events.jsonl"] == {
         "present": True,
@@ -632,12 +687,14 @@ def test_mismatched_finding_id_between_issue_and_event_no_double_count():
         findings=findings, issues=issues, state={}, events=events
     )
 
-    assert result["stages"]["admitted"] == 1
-    assert result["stages"]["attempted"] == 1
-    assert result["stages"]["verified"] == 1
-    assert result["stages"]["applied"] == 1
+    # f2 is event-only, so closure counts it in every preceding stage too;
+    # f1 and f2 remain distinct keys (no double count).
+    assert result["stages"]["admitted"] == 2
+    assert result["stages"]["attempted"] == 2
+    assert result["stages"]["verified"] == 2
+    assert result["stages"]["applied"] == 2
     assert result["stages"]["resolved"] == 1
-    assert result["by_rule"]["ruff-b904"]["applied"] == 1
+    assert result["by_rule"]["ruff-b904"]["applied"] == 2
 
 
 def test_cli_report_funnel_rejects_html_format(tmp_path):
@@ -705,6 +762,211 @@ def test_cli_report_funnel_output_space_form_writes_file(tmp_path):
     assert run.returncode == 0, run.stdout + run.stderr
     assert out.is_file()
     assert "Outcome Funnel" in out.read_text(encoding="utf-8")
+
+
+def test_cli_report_funnel_output_unwritable_exits_1(tmp_path):
+    ws, _state_dir = _funnel_ws(tmp_path)
+    out_dir = tmp_path / "report-dir"
+    out_dir.mkdir()
+    run = subprocess.run(
+        [
+            sys.executable,
+            str(BLUEI_CLI),
+            "report",
+            "funnel-repo",
+            "--funnel",
+            "--output",
+            str(out_dir),
+        ],
+        env=_env(ws),
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert run.returncode == 1
+    assert f"bluei: could not write report to {out_dir}" in run.stderr
+    assert "Report written" not in run.stdout
+
+
+def test_stages_are_cumulative_nested_across_every_source_kind():
+    findings = [_finding("f1"), _finding("f2")]
+    issues = {
+        "issues": [
+            # issue fields: applied/discarded pointers + resolved status
+            _issue(
+                "f1",
+                status="resolved_verified",
+                history=[{"event": "open"}],
+                applied_fix_patch={"patch_name": "local-fix-f1.patch"},
+                discarded_fix_patches=[
+                    {"patch_name": "old-fix-f1.patch", "reason": "superseded"}
+                ],
+            ),
+            # history: resolved_verified event without current resolved status
+            _issue(
+                "f2",
+                history=[{"event": "open"}, {"event": "resolved_verified"}],
+            ),
+            # github.pr_number: applied and published
+            _issue(
+                "f5",
+                github={
+                    "pr_number": 5,
+                    "pr_url": "https://example.invalid/pull/5",
+                },
+            ),
+        ]
+    }
+    events = [
+        {
+            "event": "applied",
+            "finding_ids": ["f3"],
+            "rules": ["ruff-b904"],
+        }
+    ]
+    state = {
+        "created": [
+            {
+                "type": "pr",
+                "linked_finding_ids": ["f4"],
+                "github_pr_number": 8,
+                "github_pr_url": "https://example.invalid/pull/8",
+            }
+        ]
+    }
+    result = build_outcome_funnel(
+        findings=findings, issues=issues, state=state, events=events
+    )
+
+    stages = result["stages"]
+    assert (
+        stages["discovered"]
+        >= stages["admitted"]
+        >= stages["attempted"]
+        >= stages["verified"]
+        >= stages["applied"]
+        >= stages["resolved"]
+    )
+    assert stages["applied"] >= stages["published"]
+    assert stages["verified"] >= stages["discarded"]
+    assert stages == {
+        "discovered": 5,
+        "admitted": 5,
+        "attempted": 5,
+        "verified": 5,
+        "applied": 5,
+        "discarded": 1,
+        "resolved": 2,
+        "needs_human": 0,
+        "published": 2,
+    }
+
+
+def test_discovered_counts_unique_finding_ids_and_excludes_idless_rows():
+    findings = [
+        _finding("f1", "ruff-b904"),
+        _finding("f1", "ruff-b904"),
+        {"rule": "ruff-b904"},
+        {"finding_id": "", "rule": "ruff-e501"},
+        {"finding_id": None},
+    ]
+    result = build_outcome_funnel(
+        findings=findings,
+        issues={"issues": []},
+        state={},
+        events=[],
+    )
+
+    assert result["stages"]["discovered"] == 1
+    assert result["sources"]["findings.jsonl"] == {
+        "present": True,
+        "records": 5,
+        "skipped": 0,
+        "rows_without_id": 3,
+    }
+
+
+def test_malformed_findings_issues_and_records_are_skipped_and_counted():
+    findings = [_finding("f1"), "not-a-dict", 42]
+    issues = {"issues": [_issue("f1"), "bad-issue", 7]}
+    result = build_outcome_funnel(
+        findings=findings,
+        issues=issues,
+        state={},
+        events=[],
+    )
+
+    assert result["stages"]["discovered"] == 1
+    assert result["stages"]["admitted"] == 1
+    assert result["sources"]["findings.jsonl"] == {
+        "present": True,
+        "records": 3,
+        "skipped": 2,
+        "rows_without_id": 0,
+    }
+    assert result["sources"]["issues.json"] == {
+        "present": True,
+        "records": 3,
+        "skipped": 2,
+    }
+    text = render_funnel_text(result)
+    assert "Outcome Funnel" in text
+    assert "2 skipped" in text
+
+    shape = build_outcome_funnel(
+        findings=[_finding("f1")],
+        issues={"issues": "not-a-list"},
+        state={},
+        events=[],
+    )
+    assert shape["stages"]["discovered"] == 1
+    assert shape["stages"]["admitted"] == 0
+    assert shape["sources"]["issues.json"] == {
+        "present": True,
+        "records": 0,
+        "skipped": 1,
+    }
+    assert "Outcome Funnel" in render_funnel_text(shape)
+
+
+def test_load_outcome_funnel_tolerates_malformed_file_shapes(tmp_path):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "findings.jsonl").write_text(
+        json.dumps(_finding("f1"))
+        + "\n"
+        + json.dumps(["not", "a", "dict"])
+        + "\n",
+        encoding="utf-8",
+    )
+    (state_dir / "issues.json").write_text(
+        json.dumps({"issues": "not-a-list"}), encoding="utf-8"
+    )
+    result = load_outcome_funnel(state_dir)
+
+    assert result["stages"]["discovered"] == 1
+    assert result["stages"]["admitted"] == 0
+    assert result["sources"]["findings.jsonl"]["skipped"] == 1
+    assert result["sources"]["issues.json"]["skipped"] == 1
+    assert "Outcome Funnel" in render_funnel_text(result)
+
+
+def test_suppressed_detection_is_case_insensitive():
+    findings = [_finding("f1"), _finding("f2"), _finding("f3")]
+    issues = {
+        "issues": [
+            _issue("f1", issue_id=" suppressed ", status="open"),
+            _issue("f2", issue_id="QA-2", status="SUPPRESSED_CROSS_CYCLE"),
+            _issue("f3", issue_id="QA-3", status="Open"),
+        ]
+    }
+    result = build_outcome_funnel(
+        findings=findings, issues=issues, state={}, events=[]
+    )
+
+    assert result["stages"]["admitted"] == 1
+    assert result["sources"]["issues.json"]["records"] == 3
 
 
 def test_ratios_only_along_primary_path():
