@@ -1530,6 +1530,44 @@ class TestNegativeCorpusRateStructural:
         assert result["status"] == "tentative"
         assert result["false_positive_rate"] is None
 
+    def test_structural_unscorable_negative_is_no_evidence_not_clean(
+        self, tmp_path, monkeypatch
+    ):
+        """A negative the hasher cannot evaluate (RecursionError on deep input)
+        must not be swallowed as a clean example: no evidence, gate unsatisfied."""
+        from bluei.app import emergent_rules as er
+
+        rule = self._structural_rule(
+            negative_examples=['raise SomeError("msg")', "value = compute(1)"]
+        )
+        real_hash = er.compute_structural_hash
+        seen = {"n": 0}
+
+        def flaky_hash(snippet, language):
+            seen["n"] += 1
+            if "compute(1)" in snippet:
+                raise RecursionError("too deep")
+            return real_hash(snippet, language)
+
+        monkeypatch.setattr(er, "compute_structural_hash", flaky_hash)
+        assert er._measure_structural_fps(rule) is None
+        assert _negative_corpus_rate(rule) is None
+        assert er.measure_false_positives(rule) is None
+
+        # The CLI passes the unscorable measurement through as None; with the
+        # corpus also unscorable the gate has no negative evidence at all.
+        store = EmergentRuleStore(tmp_path / "rules.json")
+        store.save([rule])
+        result = store.record_shadow_run(
+            rule.rule_id,
+            matches=2,
+            false_positives=None,
+            min_shadow_runs=1,
+            max_false_positive_rate=0.2,
+        )
+        assert result["status"] == "tentative"
+        assert result["false_positive_rate"] is None
+
     def test_text_and_regex_rates_unchanged(self):
         text_rule = EmergentRule(
             rule_id="er-text-rate",

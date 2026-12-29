@@ -857,7 +857,8 @@ def _negative_corpus_rate(rule: EmergentRule) -> float | None:
                 # Unparseable negatives cannot be scored; return no evidence
                 # rather than understating the risk.
                 return None
-        return _measure_structural_fps(replace(rule, negative_examples=examples)) / len(examples)
+        measured = _measure_structural_fps(replace(rule, negative_examples=examples))
+        return None if measured is None else measured / len(examples)
     if not examples or not pattern.search_pattern.strip():
         return None
     if pattern.detection_type == DetectionType.TEXT_PATTERN:
@@ -873,7 +874,7 @@ def _negative_corpus_rate(rule: EmergentRule) -> float | None:
     return matches / len(examples)
 
 
-def measure_false_positives(rule: EmergentRule) -> int:
+def measure_false_positives(rule: EmergentRule) -> Optional[int]:
     """Count how many of the rule's own negative examples match its pattern.
 
     Runs the rule's detection pattern against ``rule.negative_examples`` and
@@ -884,7 +885,8 @@ def measure_false_positives(rule: EmergentRule) -> int:
         rule: Emergent rule whose negatives should be evaluated.
 
     Returns:
-        Count of ``negative_examples`` that the pattern matches.
+        Count of ``negative_examples`` that the pattern matches, or ``None``
+        when a STRUCTURAL rule has a negative example that cannot be scored.
     """
     detection_type = rule.detection_pattern.detection_type
     if detection_type == DetectionType.STRUCTURAL:
@@ -930,7 +932,7 @@ def _usable_structural_blob(ast_pattern: str | None) -> dict | None:
     return blob
 
 
-def _measure_structural_fps(rule: EmergentRule) -> int:
+def _measure_structural_fps(rule: EmergentRule) -> Optional[int]:
     """Count STRUCTURAL matches among ``rule.negative_examples``.
 
     Mirrors :func:`_scan_structural`'s match logic: for Python rules each
@@ -939,7 +941,9 @@ def _measure_structural_fps(rule: EmergentRule) -> int:
     structural hash equals the blob's ``hash`` OR its fuzzy similarity to
     ``canonical_snippet`` clears the rule's threshold. Non-Python rules keep
     the whole-example hash/fuzzy comparison. Malformed blobs count zero
-    (AC-P4-4 — no crash).
+    (AC-P4-4 — no crash). Returns ``None`` when an example cannot be scored
+    at all (hashing or fuzzy matching raised): that is no evidence, not a
+    clean example.
     """
     blob = _usable_structural_blob(rule.detection_pattern.ast_pattern)
     if blob is None:
@@ -949,28 +953,32 @@ def _measure_structural_fps(rule: EmergentRule) -> int:
     language = rule.language or blob.get("language") or "python"
     threshold = get_fuzzy_threshold(rule.rule_id)
 
-    def _matches(snippet: str) -> bool:
+    def _matches(snippet: str) -> Optional[bool]:
         try:
             sub_hash = compute_structural_hash(snippet, language)
         except Exception:
-            return False
+            return None
         if sub_hash == target_hash:
             return True
         if canonical:
             try:
                 score = fuzzy_structural_match(snippet, canonical, language)
             except Exception:
-                score = 0.0
+                return None
             if score >= threshold:
                 return True
         return False
 
     if language != "python":
-        return sum(
-            1
-            for example in rule.negative_examples
-            if example and example.strip() and _matches(example)
-        )
+        count = 0
+        for example in rule.negative_examples:
+            if not example or not example.strip():
+                continue
+            matched = _matches(example)
+            if matched is None:
+                return None
+            count += int(matched)
+        return count
     count = 0
     for example in rule.negative_examples:
         if not example or not example.strip():
@@ -978,8 +986,10 @@ def _measure_structural_fps(rule: EmergentRule) -> int:
         try:
             tree = ast.parse(example)
         except (SyntaxError, ValueError, RecursionError):
-            if _matches(example):
-                count += 1
+            matched = _matches(example)
+            if matched is None:
+                return None
+            count += int(matched)
             continue
         matched = False
         for subtree in _iter_structural_subtrees(tree):
@@ -989,7 +999,10 @@ def _measure_structural_fps(rule: EmergentRule) -> int:
                 snippet_src = ""
             if not snippet_src.strip():
                 continue
-            if _matches(snippet_src):
+            hit = _matches(snippet_src)
+            if hit is None:
+                return None
+            if hit:
                 matched = True
                 break
         if matched:
