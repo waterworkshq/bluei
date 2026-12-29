@@ -263,11 +263,13 @@ def is_applicable(provenance: Optional[Dict[str, Any]], state_dir: Optional[Path
     except PatchRefusal:
         return False
     if rel is not None:
-        if Path(rel).is_absolute():
-            return False
         if state_dir is not None:
+            # Same arithmetic as the resolver: an absolute rel lands wherever
+            # it points, and only containment decides.
             base_dir = Path(state_dir).resolve()
             return (base_dir / rel).resolve().is_relative_to(base_dir)
+        if Path(rel).is_absolute():
+            return False
         return ".." not in Path(rel).parts
     resolved = Path(absolute).resolve()
     return any(resolved.is_relative_to(root.resolve()) for root in _trusted_roots(workspace))

@@ -161,6 +161,12 @@ class TestProvenance:
                                 state_dir=state_dir) is False
         assert rp.is_applicable({**complete, "patch_rel": "/etc/passwd"},
                                 state_dir=state_dir) is False
+        assert rp.is_applicable({**complete, "patch_rel": "/etc/passwd"}) is False
+        # Same arithmetic as the resolver: an absolute rel that lands inside
+        # state is contained; without the state dir nothing can vouch for it.
+        assert rp.is_applicable({**complete, "patch_rel": str(patch)}, state_dir=state_dir) is True
+        assert rp.is_applicable({**complete, "patch_rel": str(patch)}) is False
+        assert rp.resolve_patch(state_dir, {**complete, "patch_rel": str(patch)}) == patch
         # A solo record demoted to an absolute location: apply refuses it, so
         # list must not call it applicable.
         demoted = {**complete, "patch_rel": None, "patch_path": str(patch)}
