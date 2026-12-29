@@ -241,6 +241,13 @@ def resolve_patch(state_dir: Path, provenance: Dict[str, Any],
         return path
     if not isinstance(absolute, str) or not absolute:
         raise PatchRefusal("patch is not recorded under repository state; apply refuses it")
+    # Absolute retention is batch-only: solo and selected patches always live
+    # under repository state and stay on the relative path above.
+    if provenance.get("prefix") != "batch-fix" or not name.startswith("batch-fix-"):
+        raise PatchRefusal(
+            "patch is not recorded under repository state; apply refuses it "
+            "(absolute paths are trusted only for batch-fix patches)"
+        )
     path = Path(absolute)
     if path.name != name:
         raise PatchRefusal("recorded patch path and name disagree")

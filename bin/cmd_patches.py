@@ -86,6 +86,11 @@ def _parse(rest: list[str]) -> Optional[dict]:
 
 def _describe(issue: dict, pointer: str, provenance_key: str) -> dict:
     provenance = issue.get(provenance_key) or {}
+    # Applicable means the retention record is complete: batch patches are
+    # recorded by absolute path, solo and selected ones relative to state.
+    applicable = bool(
+        provenance.get("patch_sha256") and (provenance.get("patch_rel") or provenance.get("patch_path"))
+    )
     return {
         "issue_id": issue.get("id"),
         "finding_id": issue.get("finding_id"),
@@ -97,7 +102,7 @@ def _describe(issue: dict, pointer: str, provenance_key: str) -> dict:
         "prefix": provenance.get("prefix"),
         "base": provenance.get("base"),
         "retained_at": provenance.get("retained_at"),
-        "applicable": bool(provenance and provenance.get("patch_rel")),
+        "applicable": applicable,
     }
 
 

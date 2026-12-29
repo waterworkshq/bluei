@@ -502,10 +502,10 @@ class TestApplyRefusals:
             issue.pop(rp.PROVENANCE_KEY)
             expect = "no provenance"
         elif drift == "outside-state":
-            # A solo patch demoted to an absolute path is outside every trusted
-            # batch root: refused, never resolved by its recorded location.
+            # A solo patch demoted to an absolute path is refused outright:
+            # only batch patches are trusted by absolute location.
             issue[rp.PROVENANCE_KEY]["patch_rel"] = None
-            expect = "outside repository state and the trusted batch directory"
+            expect = "absolute paths are trusted only for batch-fix patches"
         elif drift == "deleted":
             patch.unlink()
             expect = "missing or escapes"
