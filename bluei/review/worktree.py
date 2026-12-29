@@ -322,9 +322,9 @@ class WorktreeMixin:
         # A03: declared scope caps (same config.limits source and defaults
         # as the solo lane) — an over-broad remediation is never committed.
         limits = getattr(self.repo.config, "limits", None) or {}
-        max_files_changed = int(limits.get("max_files_changed", 5))
-        max_loc_diff = int(limits.get("max_loc_diff", 200))
         try:
+            max_files_changed = int(limits.get("max_files_changed", 5))
+            max_loc_diff = int(limits.get("max_loc_diff", 200))
             files_changed, loc_diff = diff_stats(worktree_path)
             # git add commits untracked files too — count them against the cap.
             # Bounded 64KB chunks, never following symlinks or opening non-regular files.
@@ -357,7 +357,7 @@ class WorktreeMixin:
                         if loc_diff + breaks > max_loc_diff:
                             break
                 loc_diff += breaks + (1 if last != b"\n" else 0)
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
             result["status"] = "blocked_by_scope"
             result["scope_reason"] = "diff-unavailable"
             return result

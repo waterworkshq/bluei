@@ -911,6 +911,20 @@ def test_untracked_module_still_pauses_with_pytest_cache_guard(
     )
 
 
+@pytest.mark.parametrize("limits", [{"max_files_changed": None}, {"max_loc_diff": "abc"}])
+def test_review_push_boundary_refuses_malformed_limits_closed(tmp_path, limits):
+    worktree = _make_git_worktree(tmp_path)
+    (worktree / "app.py").write_text("print('fixed')\n", encoding="utf-8")
+    engine = _review_engine(_review_repo(tmp_path))
+    engine.repo.config.limits = limits
+    result = engine._apply_commit_push_boundary(
+        worktree,
+        {"pr_number": 1, "branch": "qa/fix-1"},
+        ["app.py"],
+        allow_review_push=True,
+    )
+    assert result["status"] == "blocked_by_scope"
+
 def test_validator_cache_dir_outside_each_worktree(tmp_path, monkeypatch):
     from bluei.engine import validation
 
