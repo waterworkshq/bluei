@@ -6,6 +6,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- `bluei patches <project> {list,apply,discard}` gives retained patches the lifecycle they lacked. `list` shows every pending issue and its patch (`--json` for the records); `apply` and `discard` take one selector (issue id, finding id or patch name) and default to a dry run — nothing changes without `--no-dry-run`, and there is no `--force`. `apply` verifies before touching anything (retention record present, bytes match the recorded digest, configured checks unchanged, checkout clean at the recorded base, `git apply --check` accepts them), then — under the repository's run locks and a full checkout checkpoint — proves the baseline, applies the exact retained bytes, runs the same acceptance gate as a repair (qualified checks, detector closure for every member, unchanged candidate), commits exactly the applied files locally (never pushes), marks the issues `resolved_verified` with the commit, and comments and closes the source GitHub issue when live actions are on. Any failure restores the checkout and leaves the issues untouched. `discard` drops the pending pointer, keeps the issues open with the reason, and never deletes the bytes or touches accepted evidence, so nothing dangles and the decision is reversible. A batch patch applies or discards for every issue it covers; a verified apply frees the capped-queue slot its issues held. Every decision is appended to `retained_patch_events.jsonl`. Exit codes follow `fix-preview`: 0 verified/completed, 1 operational failure, 2 usage or refusal.
+- Retention now records what a later apply needs: alongside the patch pointer, the issue carries the patch's sha256, base commit, the digest of the checks validation actually ran, its location under repository state and the members it covers. Patches retained before this record existed cannot be applied; discard them and run again.
+
+- 7705 → **7737 tests** (+32; 9 skipped).
+
+---
+
 ## [0.2.0-beta.6] — Verified Repair
 
 The first release since the review ladder completed. It carries the architectural audit's repair programme — a repair is accepted only when its configured checks actually ran, the detector confirms closure, the candidate is unchanged and a durable artifact (a retained verified patch or a created PR) exists; every enabled lane must meet that boundary, and positive learning waits for it — together with the merged first-run boundary work: a local `fix-preview`, trustworthy scan reporting, bounded and explicitly selected Python repair with honest current-run failure reporting, a lock re-entry detector, a built-in B904 repair for aliased handlers, and opt-in governed reuse of an accepted B904 repair as an exactly approved recipe. 101 commits across PRs #8–#18.
