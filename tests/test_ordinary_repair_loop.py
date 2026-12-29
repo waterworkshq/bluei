@@ -298,6 +298,33 @@ def test_repair_retains_single_patch_and_keeps_source_pristine(primary):
     assert "cost-limit" not in log
 
 
+def test_retained_patch_records_provenance_for_later_apply(primary):
+    """The open issue carries exactly what a later apply needs to verify the
+    retained bytes: their digest, the base commit, the checks validation ran
+    and the patch's location under repository state."""
+    import hashlib
+
+    from bluei.engine.retained_patches import checks_digest
+
+    ws, corpus, _run = primary
+    patch = _patches(ws, "ordinary-lib")[0]
+    issue = [i for i in _issues(ws, "ordinary-lib") if _rule_of(i) == "ruff-b904"][0]
+    provenance = issue["fix_patch_provenance"]
+    assert provenance["prefix"] == "local-fix"
+    assert provenance["patch_name"] == patch.name
+    assert provenance["patch_sha256"] == hashlib.sha256(patch.read_bytes()).hexdigest()
+    assert provenance["base"] == _git(corpus, "rev-parse", "HEAD").stdout.strip()
+    finding_id = issue.get("finding_id") or issue.get("id")
+    assert provenance["finding_ids"] == [finding_id]
+    assert finding_id in provenance["issue_ids"]
+    assert _state(ws, "ordinary-lib") / provenance["patch_rel"] == patch
+    assert provenance["checks_sha256"] == checks_digest([
+        ["python3", "-c", AST_SYNTAX_CHECK, "parser_util.py"],
+        ["python3", "check_cause.py"],
+    ])
+    assert provenance["retained_at"]
+
+
 @pytest.mark.parametrize("stage,expected_rc", [("pristine", 1), ("patched", 0)])
 def test_retained_patch_declares_cause_on_pristine_clone(primary, stage,
                                                          expected_rc,

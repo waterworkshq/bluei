@@ -25,6 +25,7 @@ batch-side CONTRACT (ordering, kwargs, outcomes), not helper internals.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import subprocess
 from pathlib import Path
 
@@ -35,6 +36,7 @@ from bluei.engine import batch_pr
 from bluei.engine.batch_execution import _apply_single_fix
 from bluei.engine.batch_pr import parse_pr_count, process_batch
 from bluei.engine.models import BatchGroup, FixResult
+from bluei.engine.retained_patches import checks_digest
 
 UNQUALIFIED_DETAIL = (
     "batch repair unqualified: missing configured scope/validation/closure acceptance"
@@ -143,6 +145,9 @@ def fake_acceptance(monkeypatch, tmp_path):
         },
         "retain_result": tmp_path / "patches" / "batch-fix-x.patch",
     }
+    # Retention must leave a real bounded artifact: provenance digests its bytes.
+    state["retain_result"].parent.mkdir(parents=True, exist_ok=True)
+    state["retain_result"].write_bytes(b"diff --git a/src/a.py b/src/a.py\n")
 
     def _prepare(**kwargs):
         state["prepare"].append(kwargs)
@@ -350,10 +355,22 @@ class TestLocalMode:
         # Retained patch is the artifact, into the caller-provided dir.
         assert fake_acceptance["retain"][0]["output_dir"] == tmp_path / "artifacts"
         assert f"batch-patch-retained: {fake_acceptance['retain_result']}" in log_file.read_text()
-        # Every member issue carries the verified patch and stays open.
+        # Every member issue carries the verified patch and stays open, and
+        # shares one provenance record naming every member finding.
         for issue in batch.issues:
             assert issue["verified_fix_patch"] == str(fake_acceptance["retain_result"])
             assert issue["status"] == "open"
+            provenance = issue["fix_patch_provenance"]
+            assert provenance["prefix"] == "batch-fix"
+            assert provenance["finding_ids"] == ["f001", "f002"]
+            assert provenance["issue_ids"] == ["ISS-0", "ISS-1"]
+            assert provenance["patch_sha256"] == hashlib.sha256(
+                fake_acceptance["retain_result"].read_bytes()
+            ).hexdigest()
+            assert provenance["checks_sha256"] == checks_digest(BASELINE_CHECKS)
+            # The caller-provided artifact dir is outside repository state.
+            assert provenance["patch_rel"] is None
+        assert batch.issues[0]["fix_patch_provenance"] == batch.issues[1]["fix_patch_provenance"]
         assert batch.status == "patch-verified"
         # Metrics: dispatched attempts, all members verified, zero PRs.
         assert result.metrics.attempts == 2

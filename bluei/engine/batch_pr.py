@@ -501,6 +501,18 @@ def process_batch(
                 prefix="batch-fix",
                 expected_signature=candidate.get("candidate_signature"),
             )
+            from bluei.engine.retained_patches import PROVENANCE_KEY, build_provenance
+
+            # One shared patch covers every member; record what a later
+            # apply needs to verify the exact bytes for all of them.
+            batch_state_file = getattr(args, "batch_state_file", None)
+            provenance = build_provenance(
+                patch_path=patch_path,
+                state_dir=Path(batch_state_file).parent if batch_state_file else None,
+                base=candidate_base, checks=baseline_checks, prefix="batch-fix",
+                finding_ids=[f.finding_id for f in batch.findings],
+                issue_ids=[i.get("id") or i.get("finding_id") for i in batch.issues],
+            )
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             batch.status = BatchStatus.FAILED.value
             _append_text(
@@ -519,6 +531,7 @@ def process_batch(
 
             for issue in batch.issues:
                 issue["verified_fix_patch"] = str(patch_path)
+                issue[PROVENANCE_KEY] = dict(provenance)
                 issue_id = issue.get("id") or issue.get("finding_id") or ""
                 if issue_id:
                     m.issue_patches[issue_id] = str(patch_path)

@@ -1544,6 +1544,16 @@ def _process_one_issue(
                     identity=finding.finding_id, prefix=_patch_prefix,
                     expected_signature=checked_candidate,
                 )
+                from bluei.engine.retained_patches import PROVENANCE_KEY, build_provenance
+
+                # Record what a later apply needs to verify the exact bytes:
+                # digest, base commit and the checks validation actually ran.
+                issue[PROVENANCE_KEY] = build_provenance(
+                    patch_path=_patch_path, state_dir=ctx.state_file.parent,
+                    base=candidate_base, checks=PER_REPO_BASELINE_CHECKS,
+                    prefix=_patch_prefix, finding_ids=[finding.finding_id],
+                    issue_ids=[issue.get("id") or issue.get("finding_id")],
+                )
                 issue["selected_fix_patch" if selected_repair else "verified_fix_patch"] = str(_patch_path)
                 set_issue_status(issue, "open", "candidate patch verified; source finding remains open until applied")
                 if issue in ctx.issues_data.get("issues", []):
