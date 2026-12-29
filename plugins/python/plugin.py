@@ -6,16 +6,19 @@ type-safety concerns, and TODO/FIXME debt markers.
 """
 
 import logging
-import hashlib
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import re
 
 import yaml
 
 from bluei.engine.constants import DETECTOR_CATALOG
-from bluei.engine.models import Finding, canonical_ruff_rule
+from bluei.engine.models import (
+    Finding,
+    canonical_ruff_rule,
+    stable_finding_id as _engine_stable_finding_id,
+)
 from bluei.app.plugins import ToolWrapperPlugin
 
 _logger = logging.getLogger(__name__)
@@ -26,10 +29,16 @@ _logger = logging.getLogger(__name__)
 _PLUGIN_ONLY_RUFF_CONFIDENCE = 0.88
 
 
-def stable_finding_id(repo: str, path: str, line: int, rule: str, snippet: str) -> str:
-    """Deterministic SHA-256 ID from repo, path, line, rule, and snippet."""
-    material = f"{repo}|{path}|{line}|{rule}|{snippet.strip()}"
-    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+def stable_finding_id(
+    repo: str,
+    path: str,
+    line: int,
+    rule: str,
+    snippet: str,
+    column: Optional[int] = None,
+) -> str:
+    """Deterministic SHA-256 ID from repo, path, line, rule, snippet, and optional column."""
+    return _engine_stable_finding_id(repo, path, line, rule, snippet, column=column)
 
 
 class Plugin(ToolWrapperPlugin):
@@ -124,8 +133,17 @@ class Plugin(ToolWrapperPlugin):
                 continue
             try:
                 line = int(loc.get("row", 0))
+                raw_column = loc.get("column")
+                column: Optional[int] = None
+                if raw_column is not None:
+                    if isinstance(raw_column, bool):
+                        continue
+                    parsed_column = int(raw_column)
+                    if parsed_column < 0:
+                        continue
+                    column = parsed_column if parsed_column > 0 else None
             except (TypeError, ValueError):
-                # Malformed row: skip per-item exactly like the native
+                # Malformed row/column: skip per-item exactly like the native
                 # producer's except clause; default row is 0, not 1.
                 continue
             raw_path = item.get("filename") or item.get("path")
@@ -160,11 +178,12 @@ class Plugin(ToolWrapperPlugin):
             findings.append(
                 Finding(
                     finding_id=stable_finding_id(
-                        str(repo_path), path, line, rule, message
+                        str(repo_path), path, line, rule, message, column=column
                     ),
                     repo=str(repo_path),
                     path=path,
                     line=line,
+                    column=column,
                     rule=rule,
                     snippet=message,
                     confidence=confidence,

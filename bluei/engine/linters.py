@@ -473,6 +473,15 @@ def discover_python_linter_findings(
 
             location = result.get('location', {})
             line_num = int(location.get('row', 0))
+            raw_column = location.get('column')
+            column_num: Optional[int] = None
+            if raw_column is not None:
+                if isinstance(raw_column, bool):
+                    continue
+                parsed_column = int(raw_column)
+                if parsed_column < 0:
+                    continue
+                column_num = parsed_column if parsed_column > 0 else None
 
             file_rel = str(result.get('filename', ''))
             try:
@@ -483,7 +492,8 @@ def discover_python_linter_findings(
             message = result.get('message', '')[:200]
 
             finding_id = stable_finding_id(
-                str(repo_path), file_path, line_num, rule_name, message
+                str(repo_path), file_path, line_num, rule_name, message,
+                column=column_num,
             )
 
             if finding_id in seen_finding_ids:
@@ -495,6 +505,7 @@ def discover_python_linter_findings(
                 repo=str(repo_path),
                 path=file_path,
                 line=line_num,
+                column=column_num,
                 rule=rule_name,
                 snippet=message,
                 confidence=confidence,
