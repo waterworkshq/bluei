@@ -5,7 +5,9 @@ Extracted from bin/bluei.py to reduce its surface area."""
 from __future__ import annotations
 
 import json
+import os
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 from typing import List
 
@@ -102,6 +104,11 @@ def _cmd_campaign(rest: list[str]) -> int:
         return 1
 
     from bluei.campaigns.planner import CampaignPlanner
+    from bluei.campaigns.recovery import (
+        RECOVERY_EVENT,
+        CampaignRecoveryError,
+        reconcile_campaign,
+    )
     from bluei.campaigns.state import CampaignStateManager
     from bluei.app.config import ConfigManager
     from bluei.app.state import StateManager
@@ -133,7 +140,44 @@ def _cmd_campaign(rest: list[str]) -> int:
         except FileNotFoundError:
             print(f"bluei: campaign '{campaign_id}' not found.", file=sys.stderr)
             return 1
-        _print_campaign_status(campaign, campaign_store.last_event(campaign_id))
+        events_file = campaign_store.campaigns_dir / campaign_id / "events.jsonl"
+        if os.path.islink(events_file):
+            last_event = None
+        else:
+            try:
+                events = campaign_store.events(campaign_id)
+            except UnicodeDecodeError:
+                last_event = {"event": "(event log unreadable)"}
+            else:
+                last_event = next(
+                    (
+                        event
+                        for event in reversed(events)
+                        if isinstance(event, dict)
+                        and event.get("event") != RECOVERY_EVENT
+                    ),
+                    None,
+                )
+        lock_path = campaign_store.campaigns_dir / campaign_id / "campaign.lock"
+        if os.path.lexists(lock_path):
+            _print_campaign_status(
+                campaign,
+                last_event,
+                recovery_lines=["Recovery: skipped (campaign lock held)"],
+            )
+            return 0
+        try:
+            report = reconcile_campaign(
+                campaign_store, campaign_id, record_event=False
+            )
+        except OSError as exc:
+            print(f"bluei: campaign recovery failed: {exc}", file=sys.stderr)
+            return 1
+        _print_campaign_status(
+            campaign,
+            last_event,
+            recovery_report=report,
+        )
         return 0
 
     if subcmd == "events":
@@ -229,8 +273,18 @@ def _cmd_campaign(rest: list[str]) -> int:
                 )
             else:
                 result = CampaignExecutor(campaign_store).run(campaign_id, dry_run=True)
-        except FileNotFoundError:
-            print(f"bluei: campaign '{campaign_id}' not found.", file=sys.stderr)
+        except CampaignRecoveryError as exc:
+            if exc.report is None:
+                print(f"bluei: {exc}", file=sys.stderr)
+                return 1
+            _print_recovery_refusal("run", exc.report)
+            return 2
+        except FileNotFoundError as exc:
+            campaign_file = campaign_store.campaigns_dir / campaign_id / "campaign.json"
+            if exc.filename is not None and Path(str(exc.filename)) == campaign_file:
+                print(f"bluei: campaign '{campaign_id}' not found.", file=sys.stderr)
+            else:
+                print(f"bluei: {exc}", file=sys.stderr)
             return 1
         except ValueError as exc:
             print(f"bluei: {exc}", file=sys.stderr)
@@ -273,12 +327,40 @@ def _cmd_campaign(rest: list[str]) -> int:
             )
             print(f"Paused: {campaign_id}")
         elif subcmd == "resume":
-            if campaign.status in {CampaignStatus.completed, CampaignStatus.aborted}:
-                print(
-                    f"bluei: cannot resume {campaign.status} campaign.", file=sys.stderr
-                )
-                return 1
-            _resume_campaign(campaign_store, campaign)
+            from bluei.campaigns.executor import campaign_lock
+
+            with ExitStack() as lock_stack:
+                try:
+                    lock_stack.enter_context(campaign_lock(campaign_store, campaign_id))
+                except RuntimeError:
+                    print(
+                        "bluei: campaign is already running (lock held); resume refused",
+                        file=sys.stderr,
+                    )
+                    print("Recovery: skipped (campaign lock held)", file=sys.stderr)
+                    return 2
+                try:
+                    campaign = campaign_store.load(campaign_id)
+                except FileNotFoundError:
+                    print(f"bluei: campaign '{campaign_id}' not found.", file=sys.stderr)
+                    return 1
+                try:
+                    report = reconcile_campaign(
+                        campaign_store, campaign_id, record_event=True
+                    )
+                except OSError as exc:
+                    print(f"bluei: campaign recovery failed: {exc}", file=sys.stderr)
+                    return 1
+                if report.has_inconsistencies:
+                    _print_recovery_refusal("resume", report)
+                    return 2
+                if campaign.status in {CampaignStatus.completed, CampaignStatus.aborted}:
+                    print(
+                        f"bluei: cannot resume {campaign.status} campaign.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                _resume_campaign(campaign_store, campaign)
             print(f"Resumed: {campaign_id}")
         else:
             if campaign.status == CampaignStatus.completed:
@@ -429,7 +511,22 @@ def _print_campaign_plan(campaign) -> None:
         )
 
 
-def _print_campaign_status(campaign, last_event: dict | None = None) -> None:
+def _print_recovery_refusal(action: str, report) -> None:
+    print(
+        f"bluei: refusing to {action} campaign '{report.campaign_id}': "
+        f"{report.summary()}",
+        file=sys.stderr,
+    )
+    for line in report.format_lines():
+        print(line, file=sys.stderr)
+
+
+def _print_campaign_status(
+    campaign,
+    last_event: dict | None = None,
+    recovery_report=None,
+    recovery_lines: list[str] | None = None,
+) -> None:
     print(f"Campaign: {campaign.campaign_id}")
     print(f"Title: {campaign.title}")
     print(f"Repo: {campaign.repo}")
@@ -452,6 +549,12 @@ def _print_campaign_status(campaign, last_event: dict | None = None) -> None:
         print(f"Last event: {last_event.get('event')}")
     if campaign.abort_reason:
         print(f"Abort reason: {campaign.abort_reason}")
+    if recovery_lines is not None:
+        for line in recovery_lines:
+            print(line)
+    elif recovery_report is not None:
+        for line in recovery_report.format_lines():
+            print(line)
     if campaign.phases:
         print()
     for phase in campaign.phases:

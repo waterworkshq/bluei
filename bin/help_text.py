@@ -454,6 +454,11 @@ By default runs as a dry-run — add --no-dry-run to actually heal.{RESET}
   --limit {CYAN}<n>{RESET}              Number of recent events to show
   --state-root {CYAN}<dir>{RESET}        Override repos state root for tests/tools
 
+{DIM}status (read-only), resume, and run reconcile persisted campaign state against
+patches and events (status skips if campaign.lock exists; resume and run hold
+the lock). Hard inconsistencies (including symlinked events.jsonl) refuse
+resume/run with exit code 2.{RESET}
+
 {BOLD}Examples:{RESET}
   bluei campaign plan --repo my-app --rules type-explicit-any --paths "src/api/**"
 """,

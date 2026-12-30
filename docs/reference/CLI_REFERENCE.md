@@ -124,11 +124,11 @@ bluei campaign <subcommand> --repo <name> [options]
 |------------|-------------|
 | `plan` | Read current findings and print an ordered campaign plan |
 | `list` | List saved campaign plans |
-| `status <id>` | Show a saved campaign plan with progress |
+| `status <id>` | Show a saved campaign plan with progress and recovery report |
 | `events <id>` | Show recent campaign event history |
-| `run <id>` | Walk or guardedly execute a saved plan |
+| `run <id>` | Walk or guardedly execute a saved plan (refuses on recovery inconsistencies) |
 | `pause <id>` | Pause a saved campaign plan |
-| `resume <id>` | Resume a paused campaign plan |
+| `resume <id>` | Resume a paused campaign plan (refuses on recovery inconsistencies) |
 | `abort <id>` | Abort a saved campaign plan |
 
 **Flags:**
@@ -166,7 +166,39 @@ bluei campaign resume camp-20260518-abc123 --repo my-app
 bluei campaign abort camp-20260518-abc123 --repo my-app --reason "scope changed"
 ```
 
-**Exit codes:** `0` (success), `1` (error/invalid args), `2` (campaign aborted — no matching findings)
+**Startup reconciliation:** `status`, `resume`, and `run` (both `--dry-run` and
+`--allow-mutate`) reconcile persisted campaign state via `reconcile_campaign`.
+It checks for a symlinked `events.jsonl` (live or dangling; never read or
+written through, reported as `events log is a symlink`), patch files under
+`patches/` not referenced by any `finding.fixed` event for a phase with saved
+`findings_fixed > 0` (including symlinks and a non-directory or dangling
+`patches/` path), `missing_patches` (`finding.fixed` events for saved fixed
+phases whose `patch` is empty/non-string, missing, non-regular, or resolves
+outside `patches/`), torn/non-dict/invalid-UTF-8 lines in `events.jsonl` (split
+on `\n` only, counted and warned, never rewritten), phases recorded fixed or
+completed in `campaign.json` whose `finding.fixed` or `phase.completed` events
+are missing, and `excess_finding_fixed_events` (phases where observed
+`finding.fixed` events exceed `phase.findings_fixed`). Nothing is deleted,
+moved, or invented. `status` is read-only (`record_event=False`): it reads and
+prints the real last lifecycle event (skipping trailing `recovery.identified`
+records; omitting `Last event:` when `events.jsonl` is a symlink; printing
+`(event log unreadable)` on invalid UTF-8), prints the report, writes nothing,
+and exits `0`. `status` skips reconciliation and writes nothing with `Recovery:
+skipped (campaign lock held)` when `campaign.lock` exists. `resume` and `run`
+share the `campaign_lock` context manager (`O_CREAT | O_EXCL` on
+`campaign.lock`): `resume` holds the lock across reconciliation and the resume
+save (refusing with exit `2` and `campaign is already running (lock held);
+resume refused` when already held), and `run` reconciles inside
+`CampaignExecutor.run()` under the lock, raising `CampaignRecoveryError` and
+releasing the lock on hard inconsistencies. When `resume` or `run` finds
+inconsistencies, a deduplicated `recovery.identified` event is appended (unless
+`events.jsonl` is a symlink, in which case a warning is logged and nothing is
+written) and the command refuses before mutating state with exit code `2` and
+the refusal reason plus report on stderr. `OSError` reading a non-symlink
+`events.jsonl` (including a directory or permission error) exits `1` with
+`bluei: campaign recovery failed: ...`.
+
+**Exit codes:** `0` (success), `1` (error/invalid args/unreadable event log), `2` (campaign aborted — no matching findings; `resume` with `campaign.lock` held; or `resume`/`run` refused due to recovery inconsistencies including a symlinked `events.jsonl`)
 
 ---
 
@@ -1285,7 +1317,7 @@ The bluei CLI dispatcher returns the following exit codes:
 |------|---------|------|
 | `0` | Success | Command completed successfully |
 | `1` | General failure | Invalid arguments, missing required parameters, unknown command, engine failure, path not found |
-| `2` | Campaign aborted | Campaign plan returned with `aborted` status (no matching findings) |
+| `2` | Campaign aborted / recovery refusal | Campaign plan returned with `aborted` status (no matching findings), or `campaign resume`/`run` refused due to startup recovery inconsistencies |
 
 > **Note:** The engine (`bluei/engine/`) may return
 > additional exit codes not tracked by the dispatcher. Safety gates within the

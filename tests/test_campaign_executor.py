@@ -284,6 +284,15 @@ def test_campaign_executor_resume_skips_completed_phases(tmp_path) -> None:
     campaign.findings_skipped = 1
     store = CampaignStateManager(tmp_path)
     store.save(campaign)
+    store.append_event(
+        campaign.campaign_id,
+        "phase.completed",
+        {
+            "dry_run": True,
+            "phase_id": campaign.phases[0].phase_id,
+            "finding_count": len(campaign.phases[0].finding_ids),
+        },
+    )
 
     result = CampaignExecutor(store).run(campaign.campaign_id, dry_run=True)
 
@@ -1452,6 +1461,16 @@ class TestCampaignExecutorRun:
         for phase in campaign.phases:
             phase.status = PhaseStatus.completed
         store.save(campaign)
+        for phase in campaign.phases:
+            store.append_event(
+                campaign.campaign_id,
+                "phase.completed",
+                {
+                    "dry_run": False,
+                    "phase_id": phase.phase_id,
+                    "finding_count": len(phase.finding_ids),
+                },
+            )
         exe = CampaignExecutor(store, fix_runner=MagicMock())
         result = exe.run(campaign.campaign_id, dry_run=False)
         assert result["status"] == CampaignStatus.completed

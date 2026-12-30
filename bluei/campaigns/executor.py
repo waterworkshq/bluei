@@ -13,12 +13,13 @@ import logging
 import os
 import subprocess
 from pathlib import Path
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from tempfile import TemporaryDirectory
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 _logger = logging.getLogger(__name__)
 
+from .recovery import CampaignRecoveryError, reconcile_campaign
 from .types import CampaignStatus, PhaseStatus, LearningObjective, ObjectiveTarget
 from .state import CampaignStateManager
 from bluei.engine import repair_acceptance
@@ -150,6 +151,42 @@ def autofix_fix_runner(
     }
 
 
+@contextmanager
+def campaign_lock(store: CampaignStateManager, campaign_id: str) -> Iterator[Path]:
+    """Acquire the exclusive per-campaign lock file for the duration of a block.
+
+    Uses ``O_CREAT | O_EXCL | O_WRONLY`` so acquisition is atomic across
+    concurrent processes. Releases and unlinks the lock file on exit.
+
+    Raises:
+        RuntimeError: If the lock already exists (campaign already running).
+    """
+    lock_path = store.campaigns_dir / campaign_id / "campaign.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError as exc:
+        raise RuntimeError("campaign is already running") from exc
+    try:
+        yield lock_path
+    finally:
+        try:
+            # Only remove the lock this descriptor created: a stale holder
+            # must never unlink a successor's replacement lock.
+            fd_stat = os.fstat(lock_fd)
+            path_stat = os.stat(lock_path)
+            owned = (fd_stat.st_dev, fd_stat.st_ino) == (
+                path_stat.st_dev,
+                path_stat.st_ino,
+            )
+        except OSError:
+            owned = False
+        finally:
+            os.close(lock_fd)
+        if owned:
+            lock_path.unlink(missing_ok=True)
+
+
 class CampaignExecutor:
     """Drive a planned campaign through its phases with validation, rollback, and pause support."""
 
@@ -233,6 +270,7 @@ class CampaignExecutor:
             Dict with campaign_id, status, phases_walked, and finding counts.
 
         Raises:
+            CampaignRecoveryError: If startup reconciliation detects inconsistencies.
             ValueError: If the campaign is aborted or worktree is dirty.
             RuntimeError: If another run is already in progress (lock conflict).
         """
@@ -241,11 +279,14 @@ class CampaignExecutor:
                 "campaign execution requires a fix_runner when dry_run=False"
             )
 
-        lock_path = self._lock_path(campaign_id)
-        lock_fd = self._acquire_lock(lock_path)
-        with ExitStack() as cleanup:
-            cleanup.callback(self._release_lock, lock_fd, lock_path)
+        with campaign_lock(self.campaign_store, campaign_id):
             campaign = self.campaign_store.load(campaign_id)
+            try:
+                report = reconcile_campaign(self.campaign_store, campaign_id)
+            except OSError as exc:
+                raise CampaignRecoveryError(None, error=str(exc)) from exc
+            if report.has_inconsistencies:
+                raise CampaignRecoveryError(report)
             if campaign.status == CampaignStatus.aborted:
                 raise ValueError("campaign is aborted")
             cwd = Path(worktree_path or ".")
@@ -648,11 +689,6 @@ class CampaignExecutor:
                     else {}
                 ),
             }
-    @staticmethod
-    def _release_lock(lock_fd: int, lock_path: Path) -> None:
-        os.close(lock_fd)
-        lock_path.unlink(missing_ok=True)
-
     def _pause_for_validation_failure(
         self,
         campaign,
@@ -1088,9 +1124,6 @@ class CampaignExecutor:
         campaign.pause_finding_id = None
         campaign.paused_at = None
 
-    def _lock_path(self, campaign_id: str) -> Path:
-        return self.campaign_store.campaigns_dir / campaign_id / "campaign.lock"
-
     def _require_clean_git_worktree(self, worktree_path: Path) -> None:
         """Verify that worktree_path is inside a git repo with no uncommitted changes.
 
@@ -1120,21 +1153,3 @@ class CampaignExecutor:
         )
         if status.returncode != 0 or status.stdout.strip():
             raise ValueError("campaign mutation requires a clean git worktree")
-
-    def _acquire_lock(self, lock_path: Path) -> int:
-        """Create an exclusive lock file to prevent concurrent campaign runs.
-
-        Args:
-            lock_path: Path to the lock file.
-
-        Returns:
-            Open file descriptor for the lock.
-
-        Raises:
-            RuntimeError: If the lock already exists (campaign already running).
-        """
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            return os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError as exc:
-            raise RuntimeError("campaign is already running") from exc
