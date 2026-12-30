@@ -32,18 +32,23 @@ def _cmd_report(name: str, passthrough: list[str]):
     fmt = "text"
     output = None
     days = 30
-    for arg in passthrough:
+    for i, arg in enumerate(passthrough):
         if arg.startswith("--format="):
             fmt = arg.split("=", 1)[1]
-        elif arg == "--format" and passthrough.index(arg) + 1 < len(passthrough):
-            fmt = passthrough[passthrough.index(arg) + 1]
+        elif arg == "--format" and i + 1 < len(passthrough):
+            fmt = passthrough[i + 1]
         elif arg.startswith("--output="):
             output = arg.split("=", 1)[1]
-        elif arg == "-o" and passthrough.index(arg) + 1 < len(passthrough):
-            output = passthrough[passthrough.index(arg) + 1]
+        elif arg in ("--output", "-o") and i + 1 < len(passthrough):
+            output = passthrough[i + 1]
         elif arg.startswith("--days="):
             try:
                 days = int(arg.split("=", 1)[1])
+            except ValueError:
+                pass
+        elif arg == "--days" and i + 1 < len(passthrough):
+            try:
+                days = int(passthrough[i + 1])
             except ValueError:
                 pass
 
@@ -56,6 +61,45 @@ def _cmd_report(name: str, passthrough: list[str]):
 
     repo_path = str(repo.config.path)
     repos_dir = config_mgr.repos_dir
+
+    if _has_flag(passthrough, "--funnel"):
+        from bluei.engine.funnel import load_outcome_funnel, render_funnel_text
+
+        if _has_flag(passthrough, "--watch"):
+            print(
+                "bluei: report --funnel does not support --watch",
+                file=sys.stderr,
+            )
+            return 1
+        if fmt not in ("text", "json"):
+            print(
+                "bluei: report --funnel supports --format text or json",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            funnel = load_outcome_funnel(repos_dir / name / "state")
+        except Exception as exc:
+            print(f"bluei: report generation failed: {exc}", file=sys.stderr)
+            return 1
+        output_text = (
+            _json.dumps(funnel, indent=2, default=str)
+            if fmt == "json"
+            else render_funnel_text(funnel)
+        )
+        if output:
+            try:
+                Path(output).write_text(output_text)
+            except OSError as exc:
+                print(
+                    f"bluei: could not write report to {output}: {exc}",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"Report written to {output}")
+        else:
+            print(output_text)
+        return 0
 
     try:
         data = extract_report_data(repo_path, name, repos_dir=repos_dir, days=days)

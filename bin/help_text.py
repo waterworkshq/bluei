@@ -292,11 +292,14 @@ Supports text, JSON, HTML, and PDF formats.{RESET}
   bluei report {CYAN}<project-name>{RESET} --format html -o report.html
   bluei report {CYAN}<project-name>{RESET} --watch --interval 60
   bluei report {CYAN}<project-name>{RESET} --notify-webhook https://hooks.example.com/report
+  bluei report {CYAN}<project-name>{RESET} --funnel --format json
 
 {BOLD}Options:{RESET}
   --format {CYAN}<fmt>{RESET}               Output format: text, json, html, pdf
+                            {DIM}(--funnel supports text or json only){RESET}
   --output, -o {CYAN}<path>{RESET}          Output file path
   --days {CYAN}<n>{RESET}                   Days of history (default: 30)
+  --funnel                   {DIM}Read-only outcome funnel from repo state (text or json){RESET}
   --watch                    {DIM}Continuously regenerate report{RESET}
   --interval {CYAN}<seconds>{RESET}         Watch interval (default: 30)
   --notify-webhook {CYAN}<url>{RESET}       POST report JSON to a webhook URL
