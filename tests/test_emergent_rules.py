@@ -2,6 +2,7 @@ import ast
 import importlib.util
 import json
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -16,6 +17,7 @@ from bluei.app.emergent_rules import (
     EmergentRuleStore,
     ShadowRuleMatch,
     _iter_structural_subtrees,
+    _negative_corpus_rate,
     extract_detection_ast,
     extract_detection_regex,
     measure_false_positives,
@@ -26,6 +28,7 @@ from bluei.app.emergent_rules import (
 )
 from bluei.engine.models import Finding
 from bluei.engine.pattern_store import FixPattern
+from bluei.engine.structural_hash import compute_structural_hash
 
 
 def _days_ago(n: int) -> str:
@@ -1315,6 +1318,315 @@ class TestRecordShadowRunWithMeasuredFPs:
         reloaded = store.load()[0]
         assert reloaded.false_positive_count == 3
         assert reloaded.false_positive_rate == 1.0
+
+
+class TestNegativeCorpusRateStructural:
+    """Structural negatives feed the shadow activation gate like text/regex."""
+
+    @staticmethod
+    def _structural_rule(
+        *,
+        rule_id: str = "er-neg-struct",
+        negative_examples=None,
+        status: EmergentRuleStatus = EmergentRuleStatus.CANDIDATE,
+    ) -> EmergentRule:
+        blob = extract_detection_ast('raise ValueError("x")', "python")
+        assert blob is not None
+        return EmergentRule(
+            rule_id=rule_id,
+            header="Structural negatives",
+            detection_pattern=DetectionPattern(
+                detection_type=DetectionType.STRUCTURAL,
+                search_pattern="",
+                file_glob="src/**/*.py",
+                ast_pattern=blob,
+            ),
+            language="python",
+            category="lint",
+            status=status,
+            negative_examples=negative_examples or [],
+        )
+
+    def test_structural_clean_negatives_get_zero_rate_and_activate(self, tmp_path):
+        store = EmergentRuleStore(tmp_path / "rules.json")
+        rule = self._structural_rule(negative_examples=['return "ok"', "x = 1"])
+        assert _negative_corpus_rate(rule) == 0.0
+        store.save([rule])
+
+        result = store.record_shadow_run(
+            rule.rule_id,
+            matches=2,
+            false_positives=0,
+            min_shadow_runs=1,
+            max_false_positive_rate=0.2,
+        )
+
+        assert result["status"] == "active"
+        assert result["false_positive_rate"] == 0.0
+        reloaded = store.load()[0]
+        assert reloaded.status == EmergentRuleStatus.ACTIVE
+        assert reloaded.false_positive_rate == 0.0
+
+    def test_structural_rule_the_matcher_cannot_evaluate_yields_no_evidence(self):
+        """Mirror the shadow scanner's preconditions: without an ast blob, or for
+        a non-python rule, the negative rate is absent — never a clean 0.0."""
+        rule = self._structural_rule(negative_examples=['return "ok"'])
+        assert _negative_corpus_rate(
+            replace(rule, detection_pattern=replace(rule.detection_pattern, ast_pattern=""))
+        ) is None
+        assert _negative_corpus_rate(replace(rule, language="javascript")) is None
+
+    def test_structural_unusable_blob_gets_no_evidence_and_gate_stays_unsatisfied(
+        self, tmp_path
+    ):
+        """A corrupt or hash-less blob cannot be evaluated: no evidence, never 0.0."""
+        base = self._structural_rule(negative_examples=['return "ok"'])
+        malformed = replace(
+            base,
+            rule_id="er-neg-struct-malformed",
+            detection_pattern=replace(base.detection_pattern, ast_pattern="{"),
+        )
+        empty_object = replace(
+            base,
+            rule_id="er-neg-struct-empty",
+            detection_pattern=replace(base.detection_pattern, ast_pattern="{}"),
+        )
+        no_hash = replace(
+            base,
+            rule_id="er-neg-struct-no-hash",
+            detection_pattern=replace(
+                base.detection_pattern,
+                ast_pattern=json.dumps({"canonical_snippet": "pass"}),
+            ),
+        )
+        assert _negative_corpus_rate(malformed) is None
+        assert _negative_corpus_rate(empty_object) is None
+        assert _negative_corpus_rate(no_hash) is None
+
+        store = EmergentRuleStore(tmp_path / "rules.json")
+        store.save([malformed])
+        result = store.record_shadow_run(
+            malformed.rule_id,
+            matches=2,
+            false_positives=0,
+            min_shadow_runs=1,
+            max_false_positive_rate=0.2,
+        )
+
+        assert result["status"] == "tentative"
+        assert result["false_positive_rate"] is None
+
+    def test_structural_matching_negatives_produce_expected_rate(self, tmp_path):
+        store = EmergentRuleStore(tmp_path / "rules.json")
+        rule = self._structural_rule(
+            negative_examples=[
+                'raise SomeError("msg")',
+                'return "ok"',
+                'raise ValueError("y")',
+            ]
+        )
+        assert _negative_corpus_rate(rule) == pytest.approx(2 / 3)
+        store.save([rule])
+
+        result = store.record_shadow_run(
+            rule.rule_id,
+            matches=3,
+            false_positives=0,
+            min_shadow_runs=1,
+            max_false_positive_rate=0.2,
+        )
+
+        assert result["status"] == "rejected"
+        assert result["false_positive_rate"] == pytest.approx(2 / 3)
+
+    def test_structural_negative_embedding_matching_statement_is_counted(self):
+        """A negative embedding a violating statement counts, matching the
+        shadow scanner's statement-subtree granularity."""
+        rule = self._structural_rule(
+            rule_id="er-neg-struct-embed",
+            negative_examples=[
+                'def f():\n    raise SomeError("msg")\n    return "ok"',
+            ],
+        )
+        assert _negative_corpus_rate(rule) == 1.0
+
+    def test_structural_multi_statement_negative_without_matching_subtree_is_zero(self):
+        rule = self._structural_rule(
+            rule_id="er-neg-struct-multi",
+            negative_examples=[
+                'def f():\n    x = 1\n    return "ok"',
+                'if ready:\n    y = 2',
+            ],
+        )
+        assert _negative_corpus_rate(rule) == 0.0
+
+    def test_structural_negative_matching_only_via_fuzzy_subtree_is_counted(self):
+        rule = self._structural_rule(
+            rule_id="er-neg-struct-fuzzy",
+            negative_examples=[
+                'def f():\n    raise ValueError("x", 1)',
+            ],
+        )
+        blob = json.loads(rule.detection_pattern.ast_pattern)
+        assert blob["hash"] != compute_structural_hash(
+            'raise ValueError("x", 1)', "python"
+        )
+        assert _negative_corpus_rate(rule) == 1.0
+
+    def test_structural_subtree_negative_rate_stays_in_unit_interval(self):
+        rule = self._structural_rule(
+            rule_id="er-neg-struct-unit",
+            negative_examples=[
+                'def f():\n    raise SomeError("msg")',
+                'raise ValueError("y")',
+                'def g():\n    return "ok"',
+            ],
+        )
+        rate = _negative_corpus_rate(rule)
+        assert rate == pytest.approx(2 / 3)
+        assert 0.0 <= rate <= 1.0
+
+    def test_structural_empty_negatives_get_none_and_gate_stays_unsatisfied(
+        self, tmp_path
+    ):
+        empty_rule = self._structural_rule(negative_examples=[])
+        blank_rule = self._structural_rule(
+            rule_id="er-neg-struct-blank", negative_examples=["   "]
+        )
+        assert _negative_corpus_rate(empty_rule) is None
+        assert _negative_corpus_rate(blank_rule) is None
+
+        store = EmergentRuleStore(tmp_path / "rules.json")
+        store.save([empty_rule])
+        result = store.record_shadow_run(
+            empty_rule.rule_id,
+            matches=2,
+            false_positives=0,
+            min_shadow_runs=1,
+            max_false_positive_rate=0.2,
+        )
+
+        assert result["status"] == "tentative"
+        assert result["false_positive_rate"] is None
+
+    def test_structural_malformed_negative_gets_no_evidence_and_gate_stays_unsatisfied(
+        self, tmp_path
+    ):
+        rule = self._structural_rule(
+            negative_examples=['raise SomeError("msg")', "def broken(:"]
+        )
+        assert _negative_corpus_rate(rule) is None
+
+        store = EmergentRuleStore(tmp_path / "rules.json")
+        store.save([rule])
+        result = store.record_shadow_run(
+            rule.rule_id,
+            matches=2,
+            false_positives=0,
+            min_shadow_runs=1,
+            max_false_positive_rate=0.2,
+        )
+
+        assert result["status"] == "tentative"
+        assert result["false_positive_rate"] is None
+
+    def test_structural_unscorable_negative_is_no_evidence_not_clean(
+        self, tmp_path, monkeypatch
+    ):
+        """A negative the hasher cannot evaluate (RecursionError on deep input)
+        must not be swallowed as a clean example: no evidence, gate unsatisfied."""
+        from bluei.app import emergent_rules as er
+
+        rule = self._structural_rule(
+            negative_examples=['raise SomeError("msg")', "value = compute(1)"]
+        )
+        real_hash = er.compute_structural_hash
+        seen = {"n": 0}
+
+        def flaky_hash(snippet, language):
+            seen["n"] += 1
+            if "compute(1)" in snippet:
+                raise RecursionError("too deep")
+            return real_hash(snippet, language)
+
+        monkeypatch.setattr(er, "compute_structural_hash", flaky_hash)
+        assert er._measure_structural_fps(rule) is None
+        assert _negative_corpus_rate(rule) is None
+        assert er.measure_false_positives(rule) is None
+
+        # The CLI passes the unscorable measurement through as None; with the
+        # corpus also unscorable the gate has no negative evidence at all.
+        store = EmergentRuleStore(tmp_path / "rules.json")
+        store.save([rule])
+        result = store.record_shadow_run(
+            rule.rule_id,
+            matches=2,
+            false_positives=None,
+            min_shadow_runs=1,
+            max_false_positive_rate=0.2,
+        )
+        assert result["status"] == "tentative"
+        assert result["false_positive_rate"] is None
+
+    def test_structural_definite_match_wins_over_unscorable_sibling_subtree(
+        self, monkeypatch
+    ):
+        """An unscorable subtree must not hide a definite match later in the
+        same negative: the example is a false positive, not 'no evidence'."""
+        from bluei.app import emergent_rules as er
+
+        rule = self._structural_rule(
+            negative_examples=['value = compute(1)\nraise ValueError("x")']
+        )
+        real_hash = er.compute_structural_hash
+
+        def flaky_hash(snippet, language):
+            if "compute(1)" in snippet:
+                raise RecursionError("too deep")
+            return real_hash(snippet, language)
+
+        monkeypatch.setattr(er, "compute_structural_hash", flaky_hash)
+        assert er._measure_structural_fps(rule) == 1
+        assert _negative_corpus_rate(rule) == 1.0
+
+    def test_text_and_regex_rates_unchanged(self):
+        text_rule = EmergentRule(
+            rule_id="er-text-rate",
+            header="Text rate",
+            detection_pattern=DetectionPattern(
+                detection_type=DetectionType.TEXT_PATTERN,
+                search_pattern="needle",
+            ),
+            language="python",
+            category="lint",
+            negative_examples=["has needle", "clean"],
+        )
+        regex_rule = EmergentRule(
+            rule_id="er-regex-rate",
+            header="Regex rate",
+            detection_pattern=DetectionPattern(
+                detection_type=DetectionType.REGEX_PATTERN,
+                search_pattern=r"foo\d+",
+            ),
+            language="python",
+            category="lint",
+            negative_examples=["foo1", "foo2", "bar"],
+        )
+        bad_regex_rule = EmergentRule(
+            rule_id="er-bad-regex",
+            header="Bad regex",
+            detection_pattern=DetectionPattern(
+                detection_type=DetectionType.REGEX_PATTERN,
+                search_pattern=r"(",
+            ),
+            language="python",
+            category="lint",
+            negative_examples=["bar"],
+        )
+
+        assert _negative_corpus_rate(text_rule) == 0.5
+        assert _negative_corpus_rate(regex_rule) == pytest.approx(2 / 3)
+        assert _negative_corpus_rate(bad_regex_rule) is None
 
 
 class TestNegativeExamplesRoundTrip:
