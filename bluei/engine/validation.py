@@ -173,8 +173,15 @@ atexit.register(_cleanup_validator_caches)
 
 
 def _validator_cache_dir(worktree: Path) -> Path:
-    """Private (0700) temp cache dir outside ``worktree``, reused and removed on exit."""
-    wt = Path(worktree).resolve()
+    """Private (0700) temp cache dir outside ``worktree``, reused and removed on exit.
+
+    Raises ``OSError`` when no candidate outside the worktree exists, including
+    when the last-resort fallback resolves inside it.
+    """
+    try:
+        wt = Path(worktree).resolve()
+    except (OSError, RuntimeError) as exc:
+        raise OSError(f"worktree path cannot be resolved: {worktree}: {exc}") from exc
     cached = _VALIDATOR_CACHE_DIRS.get(wt)
     if cached is not None:
         return cached
@@ -194,7 +201,21 @@ def _validator_cache_dir(worktree: Path) -> Path:
         except (OSError, RuntimeError):
             continue
     else:
-        path = Path(tempfile.mkdtemp(prefix="bluei-validator-cache-"))
+        path = None
+        try:
+            path = Path(tempfile.mkdtemp(prefix="bluei-validator-cache-"))
+            inside_worktree = path.resolve().is_relative_to(wt)
+        except (OSError, RuntimeError) as exc:
+            # Symlink loops surface as RuntimeError; nothing may be left behind.
+            if path is not None:
+                shutil.rmtree(path, ignore_errors=True)
+            raise OSError(f"validator cache directory unavailable for worktree {wt}: {exc}") from exc
+        if inside_worktree:
+            shutil.rmtree(path, ignore_errors=True)
+            raise OSError(
+                f"validator cache directory resolved inside worktree {wt}; "
+                "refusing to redirect validator caches into it"
+            )
     _VALIDATOR_CACHE_DIRS[wt] = path
     return path
 
@@ -407,9 +428,16 @@ def run_named_checks(
         launch prerequisites met and the process executed, not check quality.
     """
     results: Dict[str, Dict[str, Any]] = {}
-    env = _cache_safe_env(repo_path)
+    try:
+        env = _cache_safe_env(repo_path)
+    except OSError:
+        # Fail closed: never run checks with caches redirected into the worktree.
+        env = None
     for name, cmd in checks.items():
-        reason = _invocation_unavailable_reason(cmd, repo_path, environment_repo)
+        if env is None:
+            reason = "validator-cache-unavailable"
+        else:
+            reason = _invocation_unavailable_reason(cmd, repo_path, environment_repo)
         rc: Optional[int] = None
         out = ""
         if reason is None:

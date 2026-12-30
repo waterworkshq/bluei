@@ -991,6 +991,119 @@ def test_validator_cache_dir_outside_when_both_temp_and_home_inside(tmp_path, mo
     assert validation._validator_cache_dir(wt) == d
 
 
+def test_validator_cache_uses_home_candidate_outside_worktree(tmp_path, monkeypatch):
+    from bluei.engine import validation
+
+    wt = tmp_path / "wt-root"
+    (wt / "tmp").mkdir(parents=True)
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(validation, "_VALIDATOR_CACHE_DIRS", {}, raising=False)
+    monkeypatch.setenv("TMPDIR", str(wt / "tmp"))
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(validation.tempfile, "tempdir", None)
+
+    d = validation._validator_cache_dir(wt)
+    assert d.is_dir()
+    assert d.resolve().is_relative_to((fake_home / ".cache").resolve())
+    assert not d.resolve().is_relative_to(wt.resolve())
+    assert validation._validator_cache_dir(wt) == d
+
+
+def test_validator_cache_fallback_creation_errors_fail_closed(tmp_path, monkeypatch):
+    """A RuntimeError from the last-resort mkdtemp (e.g. a symlink loop in
+    TMPDIR) surfaces as an OSError and leaves nothing behind."""
+    import tempfile as _tempfile
+
+    from bluei.engine import validation
+
+    validation._VALIDATOR_CACHE_DIRS.clear()
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(_tempfile, "tempdir", None)
+
+    def _loop(*args, **kwargs):
+        raise RuntimeError("symlink loop")
+
+    monkeypatch.setattr(_tempfile, "mkdtemp", _loop)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    with pytest.raises(OSError, match="validator cache directory unavailable"):
+        validation._validator_cache_dir(wt)
+    assert not list(tmp_path.rglob("bluei-validator-cache-*"))
+    assert validation._VALIDATOR_CACHE_DIRS == {}
+
+
+def test_validator_cache_unresolvable_worktree_fails_closed(tmp_path, monkeypatch):
+    """A worktree path that cannot be resolved (symlink loop) is an OSError, so
+    run_named_checks reports the checks unavailable instead of crashing."""
+    import pathlib
+
+    from bluei.engine import validation
+
+    validation._VALIDATOR_CACHE_DIRS.clear()
+    loop_a = tmp_path / "loop-a"
+    loop_a.mkdir()
+    # Python 3.11/3.12 raise RuntimeError from resolve() on a symlink loop and
+    # 3.13 does not; simulate the raising resolve so the guard is tested the
+    # same way on every supported version.
+    real_resolve = pathlib.Path.resolve
+
+    def looped_resolve(self, *args, **kwargs):
+        if self == loop_a:
+            raise RuntimeError("Symlink loop")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "resolve", looped_resolve)
+    with pytest.raises(OSError, match="cannot be resolved"):
+        validation._validator_cache_dir(loop_a)
+    results = validation.run_named_checks(
+        loop_a, {"tests": ["python3", "-c", "pass"]}, tmp_path / "run.log", "validate"
+    )
+    assert results["tests"]["available"] is False
+    assert results["tests"]["unavailable_reason"] == "validator-cache-unavailable"
+
+
+def test_validator_cache_fallback_inside_worktree_fails_closed(tmp_path, monkeypatch):
+    from bluei.engine import validation
+
+    wt = tmp_path / "wt-root"
+    (wt / "tmp").mkdir(parents=True)
+    (wt / "home").mkdir()
+    monkeypatch.setattr(validation, "_VALIDATOR_CACHE_DIRS", {}, raising=False)
+    monkeypatch.setenv("TMPDIR", str(wt / "tmp"))
+    monkeypatch.setenv("HOME", str(wt / "home"))
+    monkeypatch.setattr(validation.tempfile, "tempdir", None)
+    real_mkdtemp = validation.tempfile.mkdtemp
+
+    def _deny_parent(prefix=None, dir=None, **kwargs):
+        if dir is not None and Path(dir).resolve() == wt.parent.resolve():
+            raise OSError("parent candidate unavailable")
+        return real_mkdtemp(prefix=prefix, dir=dir, **kwargs)
+
+    monkeypatch.setattr(validation.tempfile, "mkdtemp", _deny_parent)
+
+    with pytest.raises(OSError, match="inside worktree"):
+        validation._validator_cache_dir(wt)
+    assert not list(wt.rglob("bluei-validator-cache-*"))
+
+    log = tmp_path / "log.txt"
+    marker = tmp_path / "smoke-ran.txt"
+    results = validation.run_named_checks(
+        wt,
+        {"smoke": ["python3", "-c", f"open({str(marker)!r}, 'w').write('ran')"]},
+        log,
+        "baseline",
+    )
+    assert results["smoke"]["available"] is False
+    assert results["smoke"]["unavailable_reason"] == "validator-cache-unavailable"
+    assert results["smoke"]["rc"] == validation.RC_UNAVAILABLE
+    assert not marker.exists()
+    assert not list(wt.rglob("bluei-validator-cache-*"))
+    assert "unavailable_reason=validator-cache-unavailable" in log.read_text()
+    assert validation._VALIDATOR_CACHE_DIRS == {}
+
+
 def test_per_finding_scope_caps_measure_incremental_diff(
     tmp_path, make_finding, monkeypatch
 ):

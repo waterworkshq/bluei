@@ -274,6 +274,9 @@ def test_repair_retains_single_patch_and_keeps_source_pristine(primary):
     # Registered source is never mutated by the ordinary loop.
     assert (corpus / "parser_util.py").read_text(encoding="utf-8") \
         == PARSER_SOURCE
+    # Validator caches never land inside the corpus or the repository state area.
+    assert not list(corpus.rglob("bluei-validator-cache-*"))
+    assert not list((ws / "repos").rglob("bluei-validator-cache-*"))
 
     # Exactly one retained local patch, referenced by the open issue.
     patches = _patches(ws, "ordinary-lib")
