@@ -292,6 +292,17 @@ class TestStableFindingId:
             "repo|path.py|1|rule|snippet".encode("utf-8")
         ).hexdigest()
         assert result == expected
+        assert stable_finding_id("repo", "path.py", 1, "rule", "snippet", column=0) == expected
+
+    def test_column_changes_hash(self):
+        from plugins.python.plugin import stable_finding_id
+
+        col1 = stable_finding_id("repo", "path.py", 2, "ruff-s311", "msg", column=1)
+        col18 = stable_finding_id("repo", "path.py", 2, "ruff-s311", "msg", column=18)
+        assert col1 == hashlib.sha256(
+            "repo|path.py|2|1|ruff-s311|msg".encode("utf-8")
+        ).hexdigest()
+        assert col1 != col18
 
 
 # ---------------------------------------------------------------------------
@@ -478,6 +489,39 @@ class TestParseOutputQuickWinAutofix:
         assert f.finding_id == stable_finding_id(
             str(tmp_path), "x.py", 1, "ruff-e501", long_msg[:200]
         )
+
+    def test_parse_output_column_handling(self, plugin, tmp_path):
+        output = json.dumps([
+            {"code": "S311", "location": {"row": 2, "column": 1}, "path": "a.py", "message": "m"},
+            {"code": "S311", "location": {"row": 2, "column": 18}, "path": "a.py", "message": "m"},
+            {"code": "S311", "location": {"row": 3, "column": 0}, "path": "a.py", "message": "m"},
+            {"code": "S311", "location": {"row": 4, "column": True}, "path": "a.py", "message": "m"},
+            {"code": "S311", "location": {"row": 5, "column": -2}, "path": "a.py", "message": "m"},
+            {"code": "S311", "location": {"row": 6, "column": "bad"}, "path": "a.py", "message": "m"},
+        ])
+        findings = plugin.parse_output(output, tmp_path)
+        assert [(f.line, f.column) for f in findings] == [(2, 1), (2, 18), (3, None)]
+        assert len({f.finding_id for f in findings}) == 3
+
+    def test_parse_output_rejects_non_int_columns_without_coercion(self, plugin, tmp_path):
+        output = json.dumps([
+            {"code": "S311", "location": {"row": 2, "column": "18"}, "path": "a.py", "message": "m"},
+            {"code": "S311", "location": {"row": 3, "column": 18.9}, "path": "a.py", "message": "m"},
+            {"code": "S311", "location": {"row": 4, "column": float("inf")}, "path": "a.py", "message": "m"},
+            {"code": "S311", "location": {"row": 5, "column": True}, "path": "a.py", "message": "m"},
+            {"code": "S311", "location": {"row": 6, "column": -1}, "path": "a.py", "message": "m"},
+            {"code": "S311", "location": {"row": 7, "column": 18}, "path": "a.py", "message": "m"},
+        ])
+        findings = plugin.parse_output(output, tmp_path)
+        assert [(f.line, f.column) for f in findings] == [(7, 18)]
+
+    def test_parse_output_json_infinity_column_skipped_and_scan_continues(self, plugin, tmp_path):
+        output = (
+            '[{"code": "S311", "location": {"row": 2, "column": Infinity}, "path": "a.py", "message": "m"},'
+            ' {"code": "S311", "location": {"row": 3, "column": 9}, "path": "a.py", "message": "m"}]'
+        )
+        findings = plugin.parse_output(output, tmp_path)
+        assert [(f.line, f.column) for f in findings] == [(3, 9)]
 
 
 class TestTextScanFieldValues:

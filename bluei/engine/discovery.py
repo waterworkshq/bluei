@@ -67,6 +67,7 @@ from bluei.engine.linters import (
 from bluei.engine.models import (
     Finding,
     canonical_ruff_rule,
+    normalize_column,
     parse_iso,
     stable_finding_id,
 )
@@ -375,11 +376,17 @@ def _ast_scan_rust_files(
 
 
 def _ruff_dedupe_key(finding: Finding) -> tuple:
-    """Dedupe identity: path, line, snippet, and rule — case-normalized
-    only for ruff ids via canonical_ruff_rule, verbatim for every other
-    rule so non-Ruff codes are never aliased."""
+    """Dedupe identity: path, line, column, snippet, and rule —
+    case-normalized only for ruff ids via canonical_ruff_rule, verbatim
+    for every other rule so non-Ruff codes are never aliased."""
     rule = canonical_ruff_rule(finding.rule) or finding.rule
-    return (finding.path, finding.line, rule, finding.snippet)
+    return (
+        finding.path,
+        finding.line,
+        normalize_column(finding.column),
+        rule,
+        finding.snippet,
+    )
 
 
 def _dedupe_identical_diagnostics(

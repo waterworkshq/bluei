@@ -610,12 +610,14 @@ def test_python_scope_clean_tool_run_emits_no_regex_findings(tmp_path):
 
 
 @needs_ruff
-def test_python_scope_identical_f821_ids_are_deduplicated(tmp_path):
+def test_python_scope_keeps_all_three_f821_diagnostics_on_one_line(tmp_path):
     (tmp_path / "setup.py").write_text("")
     (tmp_path / "app.py").write_text("value = ghost + ghost + other\n")
     findings = discover_findings(tmp_path, log_file=tmp_path / "scan.log", outcomes={}, discovery_scope="python")
     undefined = [finding for finding in findings if finding.rule == "ruff-f821"]
-    assert len(undefined) == 2
+    assert len(undefined) == 3
+    assert [finding.column for finding in undefined] == [9, 17, 25]
+    assert len({finding.finding_id for finding in undefined}) == 3
     assert {finding.snippet for finding in undefined} == {"Undefined name `ghost`", "Undefined name `other`"}
 
 
@@ -654,9 +656,10 @@ def test_python_scope_preserves_unmatched_ruff_e722_from_ast_skipped_file(tmp_pa
     assert not any(f.rule == "broad-except" for f in findings)
     raw = [f for f in findings if f.rule == "ruff-e722"]
     assert len(raw) == 1
-    assert (raw[0].path, raw[0].line) == (".venv/extra.py", 3)
+    assert (raw[0].path, raw[0].line, raw[0].column) == (".venv/extra.py", 3, 1)
     assert raw[0].finding_id == stable_finding_id(
-        str(tmp_path), raw[0].path, raw[0].line, "ruff-e722", raw[0].snippet
+        str(tmp_path), raw[0].path, raw[0].line, "ruff-e722", raw[0].snippet,
+        column=raw[0].column,
     )
 
 

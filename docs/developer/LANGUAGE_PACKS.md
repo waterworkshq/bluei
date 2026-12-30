@@ -494,10 +494,11 @@ All `discover()` methods return a `list[Finding]`. The `Finding` dataclass (from
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `finding_id` | `str` | — | Unique identifier (use a hash of repo + path + line + rule) |
+| `finding_id` | `str` | — | Unique identifier (SHA-256 of repo + path + line + optional positive column + rule + stripped snippet) |
 | `repo` | `str` | — | Repository path or URL |
 | `path` | `str` | — | File path relative to repo root |
 | `line` | `int` | — | Line number (1-indexed) |
+| `column` | `int \| None` | `None` | Column number (1-indexed when provided; omitted/zero excluded from `finding_id` hash) |
 | `rule` | `str` | — | Rule ID matching a `plugin.yaml` rule |
 | `snippet` | `str` | — | Short excerpt of the problematic code (max ~200 chars) |
 | `confidence` | `float` | — | Detection confidence `0.0`–`1.0` |

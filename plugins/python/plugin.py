@@ -6,16 +6,20 @@ type-safety concerns, and TODO/FIXME debt markers.
 """
 
 import logging
-import hashlib
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import re
 
 import yaml
 
 from bluei.engine.constants import DETECTOR_CATALOG
-from bluei.engine.models import Finding, canonical_ruff_rule
+from bluei.engine.models import (
+    Finding,
+    canonical_ruff_rule,
+    normalize_column,
+    stable_finding_id as _engine_stable_finding_id,
+)
 from bluei.app.plugins import ToolWrapperPlugin
 
 _logger = logging.getLogger(__name__)
@@ -26,10 +30,16 @@ _logger = logging.getLogger(__name__)
 _PLUGIN_ONLY_RUFF_CONFIDENCE = 0.88
 
 
-def stable_finding_id(repo: str, path: str, line: int, rule: str, snippet: str) -> str:
-    """Deterministic SHA-256 ID from repo, path, line, rule, and snippet."""
-    material = f"{repo}|{path}|{line}|{rule}|{snippet.strip()}"
-    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+def stable_finding_id(
+    repo: str,
+    path: str,
+    line: int,
+    rule: str,
+    snippet: str,
+    column: Optional[int] = None,
+) -> str:
+    """Deterministic SHA-256 ID from repo, path, line, rule, snippet, and optional column."""
+    return _engine_stable_finding_id(repo, path, line, rule, snippet, column=column)
 
 
 class Plugin(ToolWrapperPlugin):
@@ -128,6 +138,17 @@ class Plugin(ToolWrapperPlugin):
                 # Malformed row: skip per-item exactly like the native
                 # producer's except clause; default row is 0, not 1.
                 continue
+            raw_column = loc.get("column")
+            if raw_column is not None and (
+                not isinstance(raw_column, int)
+                or isinstance(raw_column, bool)
+                or raw_column < 0
+            ):
+                # Strict column gate matching bluei.engine.state._is_valid_column:
+                # reject strings, floats (including inf/nan), bools, and negatives
+                # instead of coercing/truncating or raising OverflowError.
+                continue
+            column = normalize_column(raw_column)
             raw_path = item.get("filename") or item.get("path")
             if not isinstance(raw_path, str) or not raw_path:
                 continue
@@ -160,11 +181,12 @@ class Plugin(ToolWrapperPlugin):
             findings.append(
                 Finding(
                     finding_id=stable_finding_id(
-                        str(repo_path), path, line, rule, message
+                        str(repo_path), path, line, rule, message, column=column
                     ),
                     repo=str(repo_path),
                     path=path,
                     line=line,
+                    column=column,
                     rule=rule,
                     snippet=message,
                     confidence=confidence,

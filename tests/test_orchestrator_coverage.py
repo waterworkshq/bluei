@@ -676,6 +676,17 @@ class TestEnsureIssueForFinding:
         result = ensure_issue_for_finding({"issues": []}, f, 0.8)
         assert result is None
 
+    def test_persists_positive_column_and_omits_when_absent(self, make_finding):
+        from bluei.engine.orchestrator import ensure_issue_for_finding
+
+        columned = _mf(make_finding, confidence=0.95, line=2, column=18)
+        columnless = _mf(make_finding, confidence=0.95, line=3, column=None)
+        issues_data = {"issues": []}
+        issue_with_col = ensure_issue_for_finding(issues_data, columned, 0.5)
+        issue_without_col = ensure_issue_for_finding(issues_data, columnless, 0.5)
+        assert issue_with_col is not None and issue_with_col["column"] == 18
+        assert issue_without_col is not None and "column" not in issue_without_col
+
 
 # ── Consecutive fix failure detection ────────────────────────────────────────
 

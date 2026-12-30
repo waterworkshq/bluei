@@ -32,6 +32,7 @@ class Finding:
     discovered_at: Optional[str] = None
     severity: str = "medium"
     category: str = ""
+    column: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -69,8 +70,26 @@ def age_seconds(
     return max(0, int((ref - ts).total_seconds()))
 
 
-def stable_finding_id(repo: str, path: str, line: int, rule: str, snippet: str) -> str:
-    material = f"{repo}|{path}|{line}|{rule}|{snippet.strip()}"
+def normalize_column(column: Optional[int]) -> Optional[int]:
+    """Return a positive 1-based column, or None when absent or zero."""
+    if isinstance(column, int) and not isinstance(column, bool) and column > 0:
+        return column
+    return None
+
+
+def stable_finding_id(
+    repo: str,
+    path: str,
+    line: int,
+    rule: str,
+    snippet: str,
+    column: Optional[int] = None,
+) -> str:
+    col = normalize_column(column)
+    if col is not None:
+        material = f"{repo}|{path}|{line}|{col}|{rule}|{snippet.strip()}"
+    else:
+        material = f"{repo}|{path}|{line}|{rule}|{snippet.strip()}"
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 

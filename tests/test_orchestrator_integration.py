@@ -883,6 +883,39 @@ class TestCreateIssuesForFindings:
         assert len(created) == 1
         assert created[0]["finding_id"] == high.finding_id
 
+    def test_persists_positive_column_and_omits_when_absent(
+        self, tmp_path, make_finding
+    ):
+        from bluei.engine.gh import finding_from_issue_record
+        from bluei.engine.orchestrator import create_issues_for_findings
+
+        columned = _mf(
+            make_finding,
+            rule="ruff-s311",
+            line=2,
+            column=18,
+            finding_id=stable_finding_id(
+                "test-repo", "price.py", 2, "ruff-s311", "return amount + discount", column=18
+            ),
+            confidence=0.95,
+        )
+        columnless = _mf(
+            make_finding,
+            rule="ruff-s311",
+            line=3,
+            column=None,
+            confidence=0.95,
+        )
+        issues_data = {"issues": []}
+        created = create_issues_for_findings(issues_data, [columned, columnless], 0.8, 10)
+        assert len(created) == 2
+        assert created[0]["column"] == 18
+        assert "column" not in created[1]
+        reconstructed = finding_from_issue_record(created[0])
+        assert reconstructed is not None
+        assert reconstructed.column == 18
+        assert finding_from_issue_record(created[1]).column is None
+
 
 class TestChooseSafeAutofixItems:
     def test_only_safe_and_above_threshold(self, tmp_path, make_finding):
